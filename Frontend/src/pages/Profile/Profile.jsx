@@ -18,7 +18,7 @@ import toast from 'react-hot-toast'
 const Profile = () => {
   const [activeTab, setActiveTab] = useState('profile')
   const [showPasswordModal, setShowPasswordModal] = useState(false)
-  const { user, refetchUser } = useAuth()
+  const { user, refetchUser, updateSession } = useAuth()
   const queryClient = useQueryClient()
 
   const {
@@ -60,7 +60,9 @@ const Profile = () => {
   const changePasswordMutation = useMutation(
     (data) => userAPI.changePassword(data),
     {
-      onSuccess: () => {
+      onSuccess: (res) => {
+        // password change rotates the session; keep the new tokens
+        updateSession(res?.data || {})
         toast.success('Password changed successfully!')
         setShowPasswordModal(false)
         reset()

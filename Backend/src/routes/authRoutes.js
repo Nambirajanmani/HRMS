@@ -7,6 +7,9 @@ import { generateTokens, verifyRefreshToken, generatePasswordResetToken } from '
 import { AppError, AuthenticationError, ValidationError } from '../utils/errors.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 import logger from '../utils/logger.js';
+import { getSetting, getSettings } from '../services/settingsStore.js';
+import { permissionsForRole } from '../config/permissions.js';
+import { isManualLock } from '../services/accountService.js';
 
 const router = express.Router();
 // use centralized prisma client
@@ -20,6 +23,45 @@ const getEnvVariable = (key, defaultValue) => {
   return value;
 };
 
+// Session length comes from Settings > Security ("Stay signed in for")
+const refreshTtlMs = async () => (await getSetting('security.sessionDays')) * 24 * 60 * 60 * 1000;
+
+// Strip secrets and attach the role's permission list for the frontend
+const publicUser = (user) => {
+  const {
+    password, passwordResetToken, passwordResetExpires, failedLoginAttempts, lockedUntil, ...rest
+  } = user;
+  return { ...rest, permissions: permissionsForRole(user.role) };
+};
+
+// Create tokens and store the refresh token (one active session per user)
+const issueSession = async (user) => {
+  const tokens = generateTokens({ userId: user.id, role: user.role });
+  await prisma.refreshToken.deleteMany({ where: { userId: user.id } });
+  await prisma.refreshToken.create({
+    data: { token: tokens.refreshToken, userId: user.id, expiresAt: new Date(Date.now() + (await refreshTtlMs())) }
+  });
+  return tokens;
+};
+
+// Login history is best-effort: never block a login because logging failed
+const recordLogin = async (req, email, userId, success, reason) => {
+  try {
+    await prisma.loginHistory.create({
+      data: {
+        email,
+        userId: userId || null,
+        success,
+        reason,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent')?.slice(0, 255)
+      }
+    });
+  } catch (err) {
+    logger.warn('Failed to record login history', { error: err.message });
+  }
+};
+
 /** ========================= REGISTER ========================= */
 router.post('/register', validate(authSchemas.register), async (req, res, next) => {
   try {
@@ -27,7 +69,8 @@ router.post('/register', validate(authSchemas.register), async (req, res, next) 
       throw new ValidationError('Validation data missing', null, 'VALIDATION_FAILED');
     }
 
-    const { email, password, role = 'EMPLOYEE' } = req.validatedData.body;
+    // Self-registration always creates an EMPLOYEE account that waits for HR approval
+    const { email, password } = req.validatedData.body;
 
     // Check if user already exists
     const existingUser = await prisma.user.findUnique({ where: { email } });
@@ -41,20 +84,8 @@ router.post('/register', validate(authSchemas.register), async (req, res, next) 
 
     // Create user
     const user = await prisma.user.create({
-      data: { email, password: hashedPassword, role: role.toUpperCase() },
+      data: { email, password: hashedPassword, role: 'EMPLOYEE', isActive: false },
       select: { id: true, email: true, role: true, isActive: true, createdAt: true }
-    });
-
-    // Generate tokens
-    const { accessToken, refreshToken } = generateTokens({ userId: user.id, role: user.role });
-
-    // Store refresh token
-    await prisma.refreshToken.create({
-      data: {
-        token: refreshToken,
-        userId: user.id,
-        expiresAt: new Date(Date.now() + parseInt(getEnvVariable('REFRESH_TOKEN_EXPIRES_MS', '604800000')))
-      }
     });
 
     // Log audit
@@ -62,8 +93,8 @@ router.post('/register', validate(authSchemas.register), async (req, res, next) 
 
     res.status(201).json({
       status: 'success',
-      message: 'User registered successfully',
-      data: { user, accessToken, refreshToken }
+      message: 'Registration received. You can log in once HR approves your account.',
+      data: { user }
     });
   } catch (error) {
     next(error);
@@ -78,64 +109,106 @@ router.post('/login', async (req, res, next) => {
       return res.status(400).json({ status: 'error', message: 'Email and password required' });
     }
 
-    // Determine user role based on email or role field
-    let userRole = 'EMPLOYEE'; // default
-    if (email.toLowerCase() === 'admin' || role?.toLowerCase() === 'admin') {
-      userRole = 'ADMIN';
-    } else if (email.toLowerCase() === 'employee' || role?.toLowerCase() === 'employee') {
-      userRole = 'EMPLOYEE';
-    }
+    const normalizedEmail = String(email).trim();
+    const security = await getSettings(['security.maxFailedLogins', 'security.lockoutMinutes']);
 
-    // Try to find existing user
-    let user = await prisma.user.findUnique({
-      where: { email },
+    // Look up the account – accounts are only created by HR/Admin, never on login
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
       include: { employee: { include: { department: true, position: true } } }
     });
 
-    // If user doesn't exist, create one
-    if (!user) {
-      // Hash a dummy password since we're not validating passwords
-      const saltRounds = parseInt(getEnvVariable('BCRYPT_ROUNDS', '12'));
-      const hashedPassword = await bcrypt.hash('dummy_password', saltRounds);
-
-      user = await prisma.user.create({
-        data: {
-          email,
-          password: hashedPassword,
-          role: userRole,
-          isActive: true
-        },
-        include: { employee: { include: { department: true, position: true } } }
-      });
-    } else {
-      // Update role if it doesn't match the determined role
-      if (user.role !== userRole) {
-        user = await prisma.user.update({
-          where: { id: user.id },
-          data: { role: userRole },
-          include: { employee: { include: { department: true, position: true } } }
+    // Locked after too many failed attempts?
+    if (user?.lockedUntil && user.lockedUntil > new Date()) {
+      await recordLogin(req, normalizedEmail, user.id, false, 'LOCKED');
+      if (isManualLock(user.lockedUntil)) {
+        return res.status(423).json({
+          status: 'error',
+          code: 'ACCOUNT_LOCKED',
+          message: 'Your account has been locked by an Admin. Please contact them.'
         });
       }
+      const minutes = Math.ceil((user.lockedUntil - Date.now()) / 60000);
+      return res.status(423).json({
+        status: 'error',
+        code: 'ACCOUNT_LOCKED',
+        message: `Too many failed attempts. Try again in ${minutes} minute(s) or ask an Admin to unlock your account.`
+      });
     }
 
-    // Generate tokens
-    const { accessToken, refreshToken } = generateTokens({ userId: user.id, role: user.role });
+    const passwordOk = user ? await bcrypt.compare(password, user.password) : false;
+    if (!user || !passwordOk) {
+      if (user) {
+        const attempts = user.failedLoginAttempts + 1;
+        const lock = attempts >= security['security.maxFailedLogins'];
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            failedLoginAttempts: lock ? 0 : attempts,
+            lockedUntil: lock ? new Date(Date.now() + security['security.lockoutMinutes'] * 60000) : null
+          }
+        });
+        if (lock) await createAuditLog(null, 'LOCK', 'users', user.id, null, { reason: 'Too many failed logins' }, req);
+      }
+      await recordLogin(req, normalizedEmail, user?.id, false, 'INVALID_CREDENTIALS');
+      return res.status(401).json({ status: 'error', code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
+    }
 
-    // Remove old tokens and store new one
-    await prisma.refreshToken.deleteMany({ where: { userId: user.id } });
-    await prisma.refreshToken.create({
-      data: { token: refreshToken, userId: user.id, expiresAt: new Date(Date.now() + parseInt(getEnvVariable('REFRESH_TOKEN_EXPIRES_MS', '604800000'))) }
+    // Employee accounts stay locked until HR approves them
+    if (!user.isActive) {
+      await recordLogin(req, normalizedEmail, user.id, false, 'INACTIVE');
+      return res.status(403).json({
+        status: 'error',
+        code: 'ACCOUNT_PENDING_APPROVAL',
+        message: 'Your account is awaiting HR approval. You can log in once HR approves it.'
+      });
+    }
+
+    if (user.employee && ['TERMINATED', 'INACTIVE'].includes(user.employee.employmentStatus)) {
+      await recordLogin(req, normalizedEmail, user.id, false, 'EMPLOYEE_INACTIVE');
+      return res.status(403).json({
+        status: 'error',
+        code: 'ACCOUNT_DISABLED',
+        message: 'Your employee account is no longer active. Please contact HR.'
+      });
+    }
+
+    // Separate portals: /login is for employees, /admin/login is for Admin/HR/Manager
+    const portal = role?.toLowerCase();
+    if (portal === 'admin' && user.role === 'EMPLOYEE') {
+      await recordLogin(req, normalizedEmail, user.id, false, 'ROLE_MISMATCH');
+      return res.status(403).json({
+        status: 'error',
+        code: 'ROLE_MISMATCH',
+        message: 'This account does not have admin access. Please use the employee login.'
+      });
+    }
+    if (portal === 'employee' && user.role !== 'EMPLOYEE') {
+      await recordLogin(req, normalizedEmail, user.id, false, 'ROLE_MISMATCH');
+      return res.status(403).json({
+        status: 'error',
+        code: 'ROLE_MISMATCH',
+        message: 'This is an admin account. Please use the admin login.'
+      });
+    }
+
+    const { accessToken, refreshToken } = await issueSession(user);
+
+    // Successful login resets the failure counter
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date(), failedLoginAttempts: 0, lockedUntil: null }
     });
+    await recordLogin(req, normalizedEmail, user.id, true, null);
+    await createAuditLog(user.id, 'LOGIN', 'users', user.id, null, null, req);
 
-    // Update last login
-    await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+    logger.info('User logged in successfully', { userId: user.id, role: user.role });
 
-    // Remove password before sending
-    delete user.password;
-
-    logger.info('User logged in successfully', { userId: user.id, role: user.role, email: user.email });
-
-    res.json({ status: 'success', message: 'Login successful', data: { user, accessToken, refreshToken } });
+    res.json({
+      status: 'success',
+      message: 'Login successful',
+      data: { user: publicUser(user), accessToken, refreshToken }
+    });
   } catch (error) {
     logger.error('Login error', { error: error.message });
     next(error);
@@ -162,13 +235,90 @@ router.get('/me', authenticate, async (req, res, next) => {
       throw new AuthenticationError('User not found', null, 'USER_NOT_FOUND');
     }
 
-    delete user.password;
-
     res.json({
       status: 'success',
       message: 'User profile retrieved successfully',
-      data: { user }
+      data: { user: publicUser(user) }
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** ========================= REFRESH ========================= */
+// Exchanges a valid refresh token for a new token pair (rotation: the old one stops working)
+router.post('/refresh', async (req, res, next) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (!refreshToken) {
+      return res.status(400).json({ status: 'error', code: 'TOKEN_REQUIRED', message: 'Refresh token required' });
+    }
+
+    const fail = () => res.status(401).json({ status: 'error', code: 'SESSION_EXPIRED', message: 'Session expired. Please log in again.' });
+
+    let decoded;
+    try {
+      decoded = verifyRefreshToken(refreshToken);
+    } catch {
+      return fail();
+    }
+
+    const stored = await prisma.refreshToken.findUnique({ where: { token: refreshToken }, include: { user: true } });
+    if (!stored || stored.userId !== decoded.userId || stored.expiresAt < new Date() || !stored.user.isActive) {
+      return fail();
+    }
+
+    const tokens = await issueSession(stored.user);
+    res.json({ status: 'success', data: tokens });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** ========================= LOGOUT ========================= */
+// Revokes the session server-side so a stolen refresh token can't be reused
+router.post('/logout', authenticate, async (req, res, next) => {
+  try {
+    await prisma.refreshToken.deleteMany({ where: { userId: req.user.id } });
+    await createAuditLog(req.user.id, 'LOGOUT', 'users', req.user.id, null, null, req);
+    res.json({ status: 'success', message: 'Logged out' });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** ========================= CHANGE PASSWORD ========================= */
+router.post('/change-password', authenticate, async (req, res, next) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    const minLength = await getSetting('security.passwordMinLength');
+
+    if (!currentPassword || !newPassword) {
+      throw new ValidationError('Current and new password are required', null, 'VALIDATION_FAILED');
+    }
+    if (newPassword.length < minLength || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+      throw new ValidationError(`Password must be at least ${minLength} characters and contain letters and numbers`, null, 'WEAK_PASSWORD');
+    }
+    if (newPassword === currentPassword) {
+      throw new ValidationError('New password must be different from the current one', null, 'SAME_PASSWORD');
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
+    if (!(await bcrypt.compare(currentPassword, user.password))) {
+      throw new ValidationError('Current password is incorrect', null, 'WRONG_PASSWORD');
+    }
+
+    const hashed = await bcrypt.hash(newPassword, parseInt(getEnvVariable('BCRYPT_ROUNDS', '12')));
+    const updated = await prisma.user.update({
+      where: { id: user.id },
+      data: { password: hashed, mustChangePassword: false, passwordChangedAt: new Date() },
+      include: { employee: { include: { department: true, position: true } } }
+    });
+    await createAuditLog(user.id, 'PASSWORD_CHANGE', 'users', user.id, null, null, req);
+
+    // Rotate the session so other devices using the old password are signed out
+    const tokens = await issueSession(updated);
+    res.json({ status: 'success', message: 'Password changed', data: { user: publicUser(updated), ...tokens } });
   } catch (error) {
     next(error);
   }

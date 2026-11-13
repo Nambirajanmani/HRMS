@@ -1,12 +1,21 @@
 // src/middleware/auditMiddleware.js
-import { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
-import { ValidationError } from '../utils/errors.js';
+import prisma from '../config/prisma.js';
 import logger from '../utils/logger.js';
 
-const prisma = new PrismaClient({
-  errorFormat: 'pretty',
-});
+// Fields that must never be copied into the audit trail
+const SENSITIVE_KEYS = new Set(['password', 'passwordResetToken', 'passwordResetExpires', 'token', 'refreshToken', 'accessToken']);
+const redact = (value) => {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(redact);
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).filter(([k]) => !SENSITIVE_KEYS.has(k)).map(([k, v]) => [k, redact(v)])
+    );
+  }
+  return value;
+};
 
 // Get environment variable with logging
 const getEnvVariable = (key, defaultValue) => {
@@ -21,7 +30,7 @@ const getEnvVariable = (key, defaultValue) => {
 // Audit log validation schema
 const auditLogSchema = z.object({
   userId: z.string().uuid('Invalid user ID').nullable(),
-  action: z.enum(['CREATE', 'UPDATE', 'DELETE', 'READ', 'LOGIN', 'LOGOUT', 'PASSWORD_CHANGE']),
+  action: z.enum(['CREATE', 'UPDATE', 'DELETE', 'READ', 'LOGIN', 'LOGOUT', 'PASSWORD_CHANGE', 'APPROVE', 'REJECT', 'LOCK', 'UNLOCK']),
   resource: z.string().min(1, 'Resource is required'),
   resourceId: z.string().uuid('Invalid resource ID').nullable(),
   oldValues: z.any().optional(),
@@ -52,14 +61,16 @@ const auditMiddleware = async (req, res, next) => {
   res.end = function (...args) {
     auditData.statusCode = res.statusCode;
     auditData.responseTime = Date.now() - startTime;
-    req.logger.info('API Call', auditData);
+    req.logger?.info('API Call', auditData);
     originalEnd.apply(this, args);
   };
 
   next();
 };
 
-// Create audit log for specific actions
+// Create audit log for specific actions.
+// Audit entries are append-only: there is deliberately no update/delete helper.
+// A logging failure is reported but never fails the business action that already happened.
 const createAuditLog = async (userId, action, resource, resourceId, oldValues = null, newValues = null, req = null) => {
   if (getEnvVariable('AUDIT_LOGGING_ENABLED', 'true') === 'false') {
     return;
@@ -83,14 +94,14 @@ const createAuditLog = async (userId, action, resource, resourceId, oldValues = 
         action: validatedData.action,
         resource: validatedData.resource,
         resourceId: validatedData.resourceId,
-        oldValues: validatedData.oldValues ? JSON.stringify(validatedData.oldValues, null, 2) : null,
-        newValues: validatedData.newValues ? JSON.stringify(validatedData.newValues, null, 2) : null,
+        oldValues: redact(validatedData.oldValues) ?? undefined,
+        newValues: redact(validatedData.newValues) ?? undefined,
         ipAddress: validatedData.ipAddress,
         userAgent: validatedData.userAgent,
       },
     });
 
-    req?.logger.info('Audit log created', {
+    (req?.logger || logger).info('Audit log created', {
       userId: validatedData.userId,
       action: validatedData.action,
       resource: validatedData.resource,
@@ -100,8 +111,7 @@ const createAuditLog = async (userId, action, resource, resourceId, oldValues = 
     const errorMessage = error instanceof z.ZodError
       ? `Invalid audit log data: ${error.errors.map((e) => e.message).join(', ')}`
       : `Failed to create audit log: ${error.message}`;
-    req?.logger.error(errorMessage, { userId, action, resource, resourceId });
-    throw new ValidationError(errorMessage, error.errors || null, 'AUDIT_LOG_FAILED');
+    (req?.logger || logger).error(errorMessage, { userId, action, resource, resourceId });
   }
 };
 

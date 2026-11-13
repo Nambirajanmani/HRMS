@@ -131,10 +131,10 @@ router.get('/', authenticate, authorize('ADMIN', 'HR'), async (req, res, next) =
     // Add search functionality
     if (search) {
       where.OR = [
-        { firstName: { contains: search, mode: 'insensitive' } },
-        { lastName: { contains: search, mode: 'insensitive' } },
-        { email: { contains: search, mode: 'insensitive' } },
-        { jobPosting: { title: { contains: search, mode: 'insensitive' } } },
+        { firstName: { contains: search } },
+        { lastName: { contains: search } },
+        { email: { contains: search } },
+        { jobPosting: { title: { contains: search } } },
       ];
     }
 

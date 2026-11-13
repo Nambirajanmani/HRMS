@@ -218,10 +218,10 @@ router.get('/', authenticate, authorize('ADMIN', 'HR'), async (req, res, next) =
     if (search) {
       filters.application = {
         OR: [
-          { firstName: { contains: search, mode: 'insensitive' } },
-          { lastName: { contains: search, mode: 'insensitive' } },
-          { email: { contains: search, mode: 'insensitive' } },
-          { jobPosting: { title: { contains: search, mode: 'insensitive' } } },
+          { firstName: { contains: search } },
+          { lastName: { contains: search } },
+          { email: { contains: search } },
+          { jobPosting: { title: { contains: search } } },
         ],
       };
     }

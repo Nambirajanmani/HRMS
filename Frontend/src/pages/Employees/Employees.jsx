@@ -1,8 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useQuery } from 'react-query';
-import { Link } from 'react-router-dom';
-import { PlusIcon, MagnifyingGlassIcon, FunnelIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import { employeeAPI } from '../../services/api';
+import { useQuery, useMutation } from 'react-query';
+import toast from 'react-hot-toast';
+import Modal from '../../components/UI/Modal';
+import { Link, useSearchParams } from 'react-router-dom';
+import { PlusIcon, MagnifyingGlassIcon, FunnelIcon, XMarkIcon, ArrowDownTrayIcon, ArrowUpTrayIcon } from '@heroicons/react/24/outline';
+import { employeeAPI, departmentAPI, positionAPI, saveBlob } from '../../services/api';
+import ImportEmployeesModal from './ImportEmployeesModal';
 import Table from '../../components/UI/Table';
 import Badge from '../../components/UI/Badge';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
@@ -17,15 +20,44 @@ const Employees = () => {
   // State management using hooks
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
-  const [filters, setFilters] = useState({
-    departmentId: '',
-    employmentStatus: '',
-    employmentType: ''
-  });
-  const [showFilters, setShowFilters] = useState(false);
+  // Filters can be preset from the URL (e.g. dashboard links: ?employmentStatus=PROBATION)
+  const [searchParams] = useSearchParams();
+  const [filters, setFilters] = useState(() => ({
+    departmentId: searchParams.get('departmentId') || '',
+    positionId: '',
+    employmentStatus: searchParams.get('employmentStatus') || '',
+    employmentType: '',
+    hireDateFrom: '',
+    hireDateTo: ''
+  }));
+  const [showFilters, setShowFilters] = useState(() => searchParams.has('employmentStatus') || searchParams.has('departmentId'));
 
-  const { hasPermission } = useAuth();
+  const { hasPermission, can } = useAuth();
+  const canApprove = can('users.manage');
   const debouncedSearch = useDebounce(search, 300);
+  const [approvedCredentials, setApprovedCredentials] = useState(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // Filter options
+  const { data: deptRes } = useQuery(['departments', 'filter-options'], () => departmentAPI.getAll({ limit: 100 }), { staleTime: 5 * 60 * 1000 });
+  const { data: posRes } = useQuery(['positions', 'filter-options'], () => positionAPI.getAll({ limit: 100 }), { staleTime: 5 * 60 * 1000 });
+  const departmentOptions = deptRes?.data?.departments || [];
+  const positionOptions = posRes?.data?.positions || [];
+
+  // Export the list with the current filters applied
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      const { page: _p, limit: _l, ...params } = buildQueryParams();
+      const blob = await employeeAPI.exportCsv(params);
+      saveBlob(blob, `employees-${new Date().toISOString().slice(0, 10)}.csv`);
+    } catch (err) {
+      toast.error(err?.message || 'Export failed');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   // Reset page when search or filters change
   useEffect(() => {
@@ -74,6 +106,49 @@ const Employees = () => {
     }
   );
 
+  // HR approval: activates the employee's portal login and returns a temporary password
+  const approveMutation = useMutation((employee) => employeeAPI.approve(employee.id), {
+    onSuccess: (res, employee) => {
+      toast.success(res?.message || 'Employee approved');
+      setApprovedCredentials({
+        name: `${employee.firstName} ${employee.lastName}`,
+        ...res?.data?.credentials,
+        emailSent: res?.data?.emailSent
+      });
+      refetch();
+    },
+    onError: (err) => toast.error(err?.message || 'Failed to approve employee')
+  });
+
+  const revokeMutation = useMutation((employee) => employeeAPI.revokeAccess(employee.id), {
+    onSuccess: () => {
+      toast.success('Portal access revoked');
+      refetch();
+    },
+    onError: (err) => toast.error(err?.message || 'Failed to revoke access')
+  });
+
+  const handleApprove = useCallback((employee) => {
+    const isReset = employee.user?.isActive;
+    const msg = isReset
+      ? `Reset the portal password for ${employee.firstName} ${employee.lastName}?`
+      : `Approve ${employee.firstName} ${employee.lastName} to log in to the employee portal?`;
+    if (window.confirm(msg)) approveMutation.mutate(employee);
+  }, [approveMutation]);
+
+  const handleRevoke = useCallback((employee) => {
+    if (window.confirm(`Revoke portal access for ${employee.firstName} ${employee.lastName}?`)) {
+      revokeMutation.mutate(employee);
+    }
+  }, [revokeMutation]);
+
+  const getAccessBadge = (employee) => {
+    if (employee.employmentStatus === 'TERMINATED') return <Badge variant="error">Disabled</Badge>;
+    return employee.user?.isActive
+      ? <Badge variant="success">Approved</Badge>
+      : <Badge variant="warning">Pending approval</Badge>;
+  };
+
   // Memoized data extraction with null safety
   const employees = data?.data?.employees || [];
   const pagination = data?.data?.pagination || null;
@@ -94,8 +169,11 @@ const Employees = () => {
     setSearch('');
     setFilters({
       departmentId: '',
+      positionId: '',
       employmentStatus: '',
-      employmentType: ''
+      employmentType: '',
+      hireDateFrom: '',
+      hireDateTo: ''
     });
   }, []);
 
@@ -165,133 +243,79 @@ const Employees = () => {
   }, []);
 
   // Render filter controls
+  const selectClass = 'block w-full pl-3 pr-8 py-2 border border-gray-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500';
+  const activeFilterCount = Object.values(filters).filter(Boolean).length + (search.trim() ? 1 : 0);
+
   const renderFilters = () => (
-    <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden transition-all duration-200">
-      <div className="p-4">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-          {/* Search Input */}
-          <div className="relative">
-            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
-            </div>
-            <input
-              type="text"
-              placeholder="Search employees..."
-              className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm transition duration-150"
-              value={search}
-              onChange={handleSearchChange}
-            />
-          </div>
-
-          {/* Toggle Filters Button (Mobile) */}
-          <button
-            onClick={toggleFilters}
-            className="sm:hidden inline-flex items-center px-4 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-colors"
-          >
-            <FunnelIcon className="h-5 w-5 mr-2" />
-            Filters
+    <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-4 space-y-3">
+      <div className="flex flex-col sm:flex-row gap-3">
+        <div className="relative flex-1">
+          <MagnifyingGlassIcon className="absolute left-3 top-1/2 -translate-y-1/2 h-5 w-5 text-gray-400" />
+          <input
+            type="search"
+            aria-label="Search employees"
+            placeholder="Search by name, employee ID, email or phone"
+            className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            value={search}
+            onChange={handleSearchChange}
+          />
+        </div>
+        <button type="button" onClick={toggleFilters}
+          className="inline-flex items-center justify-center px-4 py-2 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">
+          <FunnelIcon className="h-5 w-5 mr-2" />
+          Filters{activeFilterCount ? ` (${activeFilterCount})` : ''}
+        </button>
+        {activeFilterCount > 0 && (
+          <button type="button" onClick={handleClearFilters}
+            className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium rounded-md text-gray-700 hover:bg-gray-100">
+            <XMarkIcon className="h-5 w-5 mr-1" /> Clear
           </button>
+        )}
+      </div>
 
-          {/* Status Filter (Desktop) */}
-          <div className="hidden sm:block">
-            <select
-              className="block w-full pl-3 pr-10 py-2 text-base border border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md transition duration-150 bg-white"
-              value={filters.employmentStatus}
-              onChange={(e) => handleFilterChange('employmentStatus', e.target.value)}
-            >
-              <option value="">All Status</option>
-              <option value="ACTIVE">Active</option>
-              <option value="INACTIVE">Inactive</option>
-              <option value="TERMINATED">Terminated</option>
-              <option value="ON_LEAVE">On Leave</option>
-              <option value="PROBATION">Probation</option>
+      {showFilters && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 pt-3 border-t border-gray-100">
+          <label className="text-xs font-medium text-gray-600">Department
+            <select className={`${selectClass} mt-1`} value={filters.departmentId} onChange={(e) => handleFilterChange('departmentId', e.target.value)}>
+              <option value="">All departments</option>
+              {departmentOptions.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
-          </div>
-
-          {/* Type Filter (Desktop) */}
-          <div className="hidden sm:block">
-            <select
-              className="block w-full pl-3 pr-10 py-2 text-base border border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md transition duration-150 bg-white"
-              value={filters.employmentType}
-              onChange={(e) => handleFilterChange('employmentType', e.target.value)}
-            >
-              <option value="">All Types</option>
-              <option value="FULL_TIME">Full Time</option>
-              <option value="PART_TIME">Part Time</option>
+          </label>
+          <label className="text-xs font-medium text-gray-600">Designation
+            <select className={`${selectClass} mt-1`} value={filters.positionId} onChange={(e) => handleFilterChange('positionId', e.target.value)}>
+              <option value="">All designations</option>
+              {positionOptions.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+            </select>
+          </label>
+          <label className="text-xs font-medium text-gray-600">Status
+            <select className={`${selectClass} mt-1`} value={filters.employmentStatus} onChange={(e) => handleFilterChange('employmentStatus', e.target.value)}>
+              <option value="">All statuses</option>
+              <option value="WORKING">Current employees</option>
+              <option value="ACTIVE">Active</option>
+              <option value="PROBATION">Probation</option>
+              <option value="ON_LEAVE">On leave</option>
+              <option value="INACTIVE">Inactive</option>
+              <option value="TERMINATED">Exited</option>
+            </select>
+          </label>
+          <label className="text-xs font-medium text-gray-600">Type
+            <select className={`${selectClass} mt-1`} value={filters.employmentType} onChange={(e) => handleFilterChange('employmentType', e.target.value)}>
+              <option value="">All types</option>
+              <option value="FULL_TIME">Full time</option>
+              <option value="PART_TIME">Part time</option>
               <option value="CONTRACT">Contract</option>
               <option value="INTERN">Intern</option>
               <option value="CONSULTANT">Consultant</option>
             </select>
-          </div>
-
-          {/* Clear Filters Button */}
-          <button
-            onClick={handleClearFilters}
-            className="hidden sm:inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-gray-600 hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500 transition-colors"
-          >
-            Clear Filters
-          </button>
+          </label>
+          <label className="text-xs font-medium text-gray-600">Joined from
+            <input type="date" className={`${selectClass} mt-1`} value={filters.hireDateFrom} onChange={(e) => handleFilterChange('hireDateFrom', e.target.value)} />
+          </label>
+          <label className="text-xs font-medium text-gray-600">Joined to
+            <input type="date" className={`${selectClass} mt-1`} value={filters.hireDateTo} min={filters.hireDateFrom || undefined} onChange={(e) => handleFilterChange('hireDateTo', e.target.value)} />
+          </label>
         </div>
-
-        {/* Mobile Filters Panel */}
-        {showFilters && (
-          <div className="mt-4 sm:hidden space-y-4 animate-slideUp bg-gray-50 p-4 rounded-lg border border-gray-200">
-            <div className="flex justify-between items-center">
-              <h3 className="text-lg font-medium text-gray-900">Filters</h3>
-              <button 
-                onClick={toggleFilters}
-                className="text-gray-400 hover:text-gray-500"
-              >
-                <XMarkIcon className="h-5 w-5" />
-              </button>
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Status</label>
-              <select
-                className="block w-full pl-3 pr-10 py-2 text-base border border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md bg-white"
-                value={filters.employmentStatus}
-                onChange={(e) => handleFilterChange('employmentStatus', e.target.value)}
-              >
-                <option value="">All Status</option>
-                <option value="ACTIVE">Active</option>
-                <option value="INACTIVE">Inactive</option>
-                <option value="TERMINATED">Terminated</option>
-                <option value="ON_LEAVE">On Leave</option>
-                <option value="PROBATION">Probation</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Type</label>
-              <select
-                className="block w-full pl-3 pr-10 py-2 text-base border border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md bg-white"
-                value={filters.employmentType}
-                onChange={(e) => handleFilterChange('employmentType', e.target.value)}
-              >
-                <option value="">All Types</option>
-                <option value="FULL_TIME">Full Time</option>
-                <option value="PART_TIME">Part Time</option>
-                <option value="CONTRACT">Contract</option>
-                <option value="INTERN">Intern</option>
-                <option value="CONSULTANT">Consultant</option>
-              </select>
-            </div>
-            <div className="flex space-x-3">
-              <button
-                onClick={handleClearFilters}
-                className="w-full inline-flex items-center justify-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-gray-600 hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500 transition-colors"
-              >
-                Clear Filters
-              </button>
-              <button
-                onClick={toggleFilters}
-                className="w-full inline-flex items-center justify-center px-4 py-2 border border-gray-300 text-sm font-medium rounded-md shadow-sm text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-colors"
-              >
-                Apply
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 
@@ -319,6 +343,9 @@ const Employees = () => {
               </Table.Head>
               <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Hire Date
+              </Table.Head>
+              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+                Portal Access
               </Table.Head>
               <Table.Head className="px-6 py-3 text-right text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Actions
@@ -360,6 +387,42 @@ const Employees = () => {
                 <Table.Cell className="px-6 py-4 whitespace-nowrap">
                   <div className="text-sm text-gray-900">
                     {employee.hireDate ? formatDate(employee.hireDate) : 'N/A'}
+                  </div>
+                </Table.Cell>
+                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                  <div className="flex items-center gap-2">
+                    {getAccessBadge(employee)}
+                    {canApprove && employee.employmentStatus !== 'TERMINATED' && (
+                      employee.user?.isActive ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleApprove(employee)}
+                            disabled={approveMutation.isLoading}
+                            className="text-xs text-indigo-600 hover:text-indigo-900 disabled:opacity-50"
+                          >
+                            Reset password
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRevoke(employee)}
+                            disabled={revokeMutation.isLoading}
+                            className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
+                          >
+                            Revoke
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleApprove(employee)}
+                          disabled={approveMutation.isLoading}
+                          className="px-2 py-1 text-xs font-medium rounded bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
+                        >
+                          Approve
+                        </button>
+                      )
+                    )}
                   </div>
                 </Table.Cell>
                 <Table.Cell className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
@@ -459,15 +522,29 @@ const Employees = () => {
             {pagination?.total || 0} {pagination?.total === 1 ? 'employee' : 'employees'} in your organization
           </p>
         </div>
-        {hasPermission && hasPermission(['SUPERADMIN', 'ADMIN', 'HR']) && (
-          <Link 
-            to="/employees/create" 
-            className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-gradient-to-br from-indigo-600 to-indigo-500 hover:from-indigo-700 hover:to-indigo-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-all duration-150 transform hover:-translate-y-0.5 hover:shadow-md"
-          >
-            <PlusIcon className="h-5 w-5 mr-2 -ml-1" />
-            Add Employee
-          </Link>
-        )}
+        <div className="flex flex-wrap gap-2">
+          {can('employees.export') && (
+            <button type="button" onClick={handleExport} disabled={exporting}
+              className="inline-flex items-center px-3 py-2 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 disabled:opacity-50">
+              <ArrowDownTrayIcon className="h-5 w-5 mr-1" /> {exporting ? 'Exporting…' : 'Export'}
+            </button>
+          )}
+          {can('employees.import') && (
+            <button type="button" onClick={() => setImportOpen(true)}
+              className="inline-flex items-center px-3 py-2 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50">
+              <ArrowUpTrayIcon className="h-5 w-5 mr-1" /> Import
+            </button>
+          )}
+          {can('employees.create') && (
+            <Link
+              to="/employees/create"
+              className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700"
+            >
+              <PlusIcon className="h-5 w-5 mr-2 -ml-1" />
+              Add Employee
+            </Link>
+          )}
+        </div>
       </div>
 
       {/* Search and Filters */}
@@ -491,6 +568,50 @@ const Employees = () => {
           />
         </div>
       )}
+
+      <ImportEmployeesModal open={importOpen} onClose={() => setImportOpen(false)} />
+
+      {/* Credentials issued on approval */}
+      <Modal
+        open={!!approvedCredentials}
+        onClose={() => setApprovedCredentials(null)}
+        title="Employee approved"
+        size="sm"
+      >
+        {approvedCredentials && (
+          <div className="space-y-4 text-sm">
+            <p className="text-gray-700">
+              <strong>{approvedCredentials.name}</strong> can now log in to the employee portal.
+              {approvedCredentials.emailSent
+                ? ' These details were also emailed to them.'
+                : ' Share these login details with them — the password will not be shown again.'}
+            </p>
+            <div className="rounded-md bg-gray-50 border border-gray-200 p-3 font-mono space-y-1">
+              <div>Email: {approvedCredentials.email}</div>
+              <div>Password: {approvedCredentials.password}</div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(`Email: ${approvedCredentials.email}\nPassword: ${approvedCredentials.password}`);
+                  toast.success('Copied to clipboard');
+                }}
+                className="px-3 py-2 rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                onClick={() => setApprovedCredentials(null)}
+                className="px-3 py-2 rounded-md bg-indigo-600 text-white hover:bg-indigo-700"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Loading overlay for subsequent requests */}
       {isLoading && data && (

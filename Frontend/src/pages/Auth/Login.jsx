@@ -2,44 +2,58 @@ import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { EyeIcon, EyeSlashIcon } from '@heroicons/react/24/outline'
 import { useAuth } from '../../contexts/AuthContext'
-import { useNavigate, useLocation } from 'react-router-dom'
+import { useNavigate, useLocation, Link } from 'react-router-dom'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import bgImage from '../../assets/login2.jpg'
 
-const Login = () => {
+// Two separate portals share this page:
+//   /login        -> employee portal (EMPLOYEE accounts only)
+//   /admin/login  -> admin portal    (ADMIN / HR / MANAGER accounts only)
+const PORTALS = {
+  employee: {
+    title: 'Employee Portal',
+    subtitle: 'Sign in to your employee account',
+    placeholder: 'you@company.com',
+    home: '/user/dashboard',
+    switchText: 'HR or Admin?',
+    switchLabel: 'Go to admin login',
+    switchTo: '/admin/login'
+  },
+  admin: {
+    title: 'Admin Portal',
+    subtitle: 'Sign in as HR / Admin',
+    placeholder: 'admin@example.com',
+    home: '/dashboard',
+    switchText: 'Are you an employee?',
+    switchLabel: 'Go to employee login',
+    switchTo: '/login'
+  }
+}
+
+const Login = ({ portal = 'employee' }) => {
+  const config = PORTALS[portal] || PORTALS.employee
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const { login } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
 
-  const from = location.state?.from?.pathname || '/dashboard'
+  const from = location.state?.from?.pathname
 
   const {
     register,
     handleSubmit,
-    formState: { errors },
-    watch
-  } = useForm({
-    defaultValues: {
-      role: 'employee' // Default role
-    }
-  })
-
-  const selectedRole = watch('role')
+    formState: { errors }
+  } = useForm()
 
   const onSubmit = async (data) => {
     setLoading(true)
     try {
-      const result = await login(data)
+      // The portal decides which role may sign in here; the server enforces it
+      const result = await login({ email: data.email, password: data.password, role: portal })
       if (result.success) {
-        // Redirect based on the ACTUAL role returned by the server (not the form selection)
-        const userRole = (result.user?.role || data.role || 'employee').toLowerCase()
-        const redirectPath = userRole === 'employee' ? '/user/dashboard' : '/dashboard'
-
-        // Only honour a previous "from" page if it isn't the landing/login page
-        const finalPath = from && !['/', '/login', '/dashboard'].includes(from) ? from : redirectPath
-
+        // Only honour a previous "from" page if it isn't a landing/login page
+        const finalPath = from && !['/', '/login', '/admin/login'].includes(from) ? from : config.home
         navigate(finalPath, { replace: true })
       }
     } finally {
@@ -52,7 +66,6 @@ const Login = () => {
       className="min-h-screen flex items-center justify-center p-4 bg-cover bg-center bg-no-repeat"
       style={{ backgroundImage: `url(${bgImage})` }}
     >
-      
       {/* Glassmorphism container */}
       <div className="w-full max-w-md relative z-10">
         <div className="backdrop-blur-xl bg-white/10 rounded-2xl shadow-2xl overflow-hidden border border-white/20">
@@ -60,10 +73,10 @@ const Login = () => {
           <div className="bg-gradient-to-r from-sky-400/90 to-green-700/90 py-8 px-8 border-b border-white/10">
             <div className="text-center">
               <h2 className="mt-4 text-3xl font-extrabold text-white">
-                Welcome Back
+                {config.title}
               </h2>
               <p className="mt-2 text-sky-100/90">
-                Sign in to your HRMS account
+                {config.subtitle}
               </p>
             </div>
           </div>
@@ -72,35 +85,7 @@ const Login = () => {
           <div className="p-8 backdrop-blur-sm bg-white/5">
             <form className="space-y-6" onSubmit={handleSubmit(onSubmit)}>
               <div className="space-y-5">
-                {/* Role Selection Dropdown */}
-                <div>
-                  <label htmlFor="role" className="block text-sm font-medium text-white/80 mb-1">
-                    Login As
-                  </label>
-                  <div className="relative">
-                    <select
-                      id="role"
-                      className="w-full px-4 py-3 rounded-lg backdrop-blur-sm bg-white/10 border border-white/20 focus:ring-2 focus:ring-sky-300 focus:border-sky-300 focus:outline-none transition duration-200 text-white appearance-none"
-                      {...register('role', {
-                        required: 'Please select a role',
-                      })}
-                    >
-                      <option value="employee" className="bg-gray-800 text-white">Employee</option>
-                      <option value="admin" className="bg-gray-800 text-white">Admin</option>
-                    </select>
-                    {/* Custom dropdown arrow */}
-                    <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-white/70">
-                      <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                      </svg>
-                    </div>
-                  </div>
-                  {errors.role && (
-                    <p className="mt-2 text-sm text-red-300">{errors.role.message}</p>
-                  )}
-                </div>
-
-                {/* Email / Username Field */}
+                {/* Email Field */}
                 <div>
                   <label htmlFor="email" className="block text-sm font-medium text-white/80 mb-1">
                     Email address
@@ -110,10 +95,10 @@ const Login = () => {
                       id="email"
                       type="email"
                       autoComplete="email"
-                      placeholder="admin@example.com"
+                      placeholder={config.placeholder}
                       className={`w-full px-4 py-3 rounded-lg backdrop-blur-sm bg-white/10 border ${errors.email ? 'border-red-400/50 focus:ring-red-400 focus:border-red-400' : 'border-white/20 focus:ring-sky-300 focus:border-sky-300'} focus:ring-2 focus:outline-none transition duration-200 text-white placeholder-white/50`}
                       {...register('email', {
-                        required: 'Email or password is required',
+                        required: 'Email is required',
                       })}
                     />
                   </div>
@@ -191,37 +176,23 @@ const Login = () => {
                   {loading ? (
                     <>
                       <LoadingSpinner size="sm" className="mr-2 text-white" />
-                      Signing in as {selectedRole === 'admin' ? 'Admin' : 'Employee'}...
+                      Signing in...
                     </>
                   ) : (
-                    `Sign in as ${selectedRole === 'admin' ? 'Admin' : 'Employee'}`
+                    'Sign in'
                   )}
                 </button>
               </div>
             </form>
-
-            {/* Glass divider */}
-            <div className="mt-6">
-              <div className="relative">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-white/20" />
-                </div>
-                <div className="relative flex justify-center text-sm">
-                  <span className="px-2 bg-transparent text-white/60">
-                    Or continue with
-                  </span>
-                </div>
-              </div>
-            </div>
           </div>
 
-          {/* Glass footer */}
+          {/* Glass footer: link to the other portal */}
           <div className="backdrop-blur-sm bg-white/5 px-8 py-4 border-t border-white/10">
             <p className="text-center text-sm text-sky-100/80">
-              Don't have an account?{' '}
-              <a href="#" className="font-medium text-sky-300 hover:text-sky-200 transition-colors">
-                Get started
-              </a>
+              {config.switchText}{' '}
+              <Link to={config.switchTo} className="font-medium text-sky-300 hover:text-sky-200 transition-colors">
+                {config.switchLabel}
+              </Link>
             </p>
           </div>
         </div>

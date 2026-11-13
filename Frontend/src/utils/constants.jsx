@@ -40,6 +40,7 @@ export const LEAVE_TYPES = {
   EMERGENCY: 'EMERGENCY',
   UNPAID: 'UNPAID',
   SABBATICAL: 'SABBATICAL',
+  CASUAL: 'CASUAL',
 };
 
 // Leave Status

@@ -50,10 +50,22 @@ const errorHandler = (err, req, res, next) => {
     error = new AppError(message, 401);
   }
 
-  res.status(error.statusCode || 500).json({
+  const statusCode = error.statusCode || 500;
+  // Don't leak internal error text for unexpected failures outside development
+  const message = statusCode >= 500 && process.env.NODE_ENV !== 'development'
+    ? 'Something went wrong. Please try again.'
+    : (error.message || 'Server Error');
+
+  // One response shape for every error: { status, message, code }
+  // (success/error kept for older frontend code that reads them)
+  res.status(statusCode).json({
+    status: 'error',
+    message,
+    code: error.code || err.code,
     success: false,
-    error: error.message || 'Server Error',
+    error: message,
     ...(error.details && { details: error.details }),
+    ...(Array.isArray(error.details) && { errors: error.details }),
     ...(process.env.NODE_ENV === 'development' && { stack: err.stack }),
   });
 };

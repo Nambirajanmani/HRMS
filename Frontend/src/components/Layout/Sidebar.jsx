@@ -3,6 +3,7 @@ import { Dialog, Transition } from '@headlessui/react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { 
   XMarkIcon,
+  KeyIcon,
   HomeIcon,
   UsersIcon,
   BuildingOfficeIcon,
@@ -14,6 +15,8 @@ import {
   ArrowRightOnRectangleIcon,
   ChevronDoubleLeftIcon,
   ChevronDoubleRightIcon,
+  DocumentChartBarIcon,
+  ShieldCheckIcon,
 } from '@heroicons/react/24/outline'
 import { useAuth } from '../../contexts/AuthContext'
 import { cn } from '../../utils/cn'
@@ -26,6 +29,9 @@ const adminNavigation = [
   { name: 'Attendance', href: '/attendance', icon: ClockIcon },
   { name: 'Leave Requests', href: '/leave', icon: CalendarDaysIcon },
   { name: 'Payroll', href: '/payroll', icon: CurrencyDollarIcon },
+  { name: 'Reports', href: '/reports', icon: DocumentChartBarIcon },
+  { name: 'Users & Roles', href: '/users', icon: KeyIcon },
+  { name: 'Audit Log', href: '/audit-log', icon: ShieldCheckIcon },
   { name: 'Settings', href: '/settings', icon: CogIcon },
 ]
 
@@ -34,6 +40,7 @@ const employeeNavigation = [
   { name: 'Dashboard', href: '/user/dashboard', icon: HomeIcon },
   { name: 'Attendance', href: '/user/time', icon: ClockIcon },
   { name: 'Leave Requests', href: '/user/leave', icon: CalendarDaysIcon },
+  { name: 'Payslips', href: '/user/payslips', icon: CurrencyDollarIcon },
 ]
 
 const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
@@ -56,8 +63,9 @@ const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
 
   const handleLogout = async () => {
     try {
+      const isEmployee = (user?.role || '').toLowerCase() === 'employee'
       await logout()
-      navigate('/login')
+      navigate(isEmployee ? '/login' : '/admin/login')
     } catch (error) {
       console.error('Logout failed:', error)
     }

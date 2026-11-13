@@ -76,12 +76,47 @@ api.interceptors.response.use(
       return retryRequest(originalConfig);
     }
 
+    // Access token expired: get a new one with the refresh token, then replay the request once
+    const isAuthEndpoint = /\/auth\/(login|refresh|register)/.test(originalConfig?.url || '');
+    if (error.response?.status === 401 && originalConfig && !originalConfig._refreshed && !isAuthEndpoint) {
+      try {
+        const accessToken = await refreshSession();
+        originalConfig._refreshed = true;
+        originalConfig.headers.Authorization = `Bearer ${accessToken}`;
+        return api(originalConfig);
+      } catch {
+        // fall through: refresh failed, session is over
+      }
+    }
+
     return handleApiError(error);
   }
 );
 
+// Single-flight refresh: many requests failing at once share one refresh call
+let refreshPromise = null;
+function refreshSession() {
+  if (!refreshPromise) {
+    const refreshToken = localStorage.getItem('refreshToken');
+    refreshPromise = (refreshToken
+      ? axios.post(`${API_BASE_URL}/auth/refresh`, { refreshToken }, { withCredentials: true })
+      : Promise.reject(new Error('No refresh token')))
+      .then((res) => {
+        const tokens = res.data?.data;
+        localStorage.setItem('accessToken', tokens.accessToken);
+        localStorage.setItem('refreshToken', tokens.refreshToken);
+        return tokens.accessToken;
+      })
+      .finally(() => { refreshPromise = null; });
+  }
+  return refreshPromise;
+}
+
 function shouldRetry(error) {
-  return (error.code === 'ECONNABORTED' || !error.response) &&
+  // Only retry idempotent reads; retrying a POST could create duplicates
+  const method = (error.config?.method || 'get').toLowerCase();
+  return method === 'get' &&
+         (error.code === 'ECONNABORTED' || !error.response) &&
          (!error.config.retryCount || error.config.retryCount < MAX_RETRIES);
 }
 
@@ -101,7 +136,9 @@ function handleApiError(error) {
     return Promise.reject(new Error('Network error. Please check your connection.'));
   }
 
-  if (response.status === 401) {
+  // A failed login is a 401 too, but must not trigger the "session expired" redirect
+  const isLoginRequest = /\/auth\/(login|change-password)/.test(error.config?.url || '');
+  if (response.status === 401 && !isLoginRequest) {
     handleUnauthorized();
   } else if (response.status === 403) {
     console.error('Access forbidden:', response.data?.message);
@@ -119,7 +156,9 @@ function handleApiError(error) {
 function handleUnauthorized() {
   localStorage.removeItem('accessToken');
   localStorage.removeItem('refreshToken');
-  window.location.href = `/login?redirect=${encodeURIComponent(window.location.pathname)}`;
+  localStorage.removeItem('user');
+  const loginPath = window.location.pathname.startsWith('/user') ? '/login' : '/admin/login';
+  window.location.href = `${loginPath}?redirect=${encodeURIComponent(window.location.pathname)}`;
 }
 
 // ======================= HELPER METHODS =======================
@@ -136,7 +175,8 @@ export const authAPI = {
   login: (credentials) => post('/auth/login', credentials),
   register: (userData) => post('/auth/register', userData),
   me: () => get('/auth/me'),
-  logout: () => post('/auth/logout')
+  logout: () => post('/auth/logout'),
+  changePassword: (data) => post('/auth/change-password', data)
 };
 
 // Employee API
@@ -145,7 +185,38 @@ export const employeeAPI = {
   getById: (id) => get(`/employees/${id}`),
   create: (data) => post('/employees', data),
   update: (id, data) => put(`/employees/${id}`, data),
-  delete: (id) => del(`/employees/${id}`)
+  delete: (id) => del(`/employees/${id}`),
+  approve: (id) => post(`/employees/${id}/approve`),
+  revokeAccess: (id) => post(`/employees/${id}/revoke-access`),
+  // lifecycle
+  deactivate: (id, reason) => post(`/employees/${id}/deactivate`, { reason }),
+  reactivate: (id, reason) => post(`/employees/${id}/reactivate`, { reason }),
+  exit: (id, data) => post(`/employees/${id}/exit`, data),
+  // salary
+  saveSalary: (id, data) => put(`/employees/${id}/salary`, data),
+  // documents
+  getDocuments: (id) => get(`/employees/${id}/documents`),
+  uploadDocument: (id, formData) => post(`/employees/${id}/documents`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 60000
+  }),
+  downloadDocument: (id, docId) => api.get(`/employees/${id}/documents/${docId}/download`, { responseType: 'blob' }),
+  deleteDocument: (id, docId) => del(`/employees/${id}/documents/${docId}`),
+  // import / export
+  exportCsv: (params) => api.get('/employees/export', { params, responseType: 'blob' }),
+  importRows: (rows, dryRun) => post('/employees/import', { rows, dryRun }, { timeout: 120000 })
+};
+
+// Save a Blob (from a download endpoint) as a file in the browser
+export const saveBlob = (blob, fileName) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
 // Department API - Updated with better error handling
@@ -172,11 +243,14 @@ export const departmentAPI = {
     }
   },
   getById: (id) => get(`/departments/${id}`),
+  getEmployees: (id, params) => get(`/departments/${id}/employees`, { params }),
   create: (data) => post('/departments', data),
   update: (id, data) => put(`/departments/${id}`, data),
+  setStatus: (id, isActive) => patch(`/departments/${id}/status`, { isActive }),
+  moveEmployees: (id, data) => post(`/departments/${id}/move-employees`, data),
+  // legacy helpers
   delete: (id) => del(`/departments/${id}`),
-  toggleStatus: (id) => patch(`/departments/${id}/toggle-status`),
-  getHierarchy: (id) => get(`/departments/${id}/hierarchy`)
+  toggleStatus: (id) => patch(`/departments/${id}/toggle-status`)
 };
 
 // Time Tracking API
@@ -188,11 +262,13 @@ export const timeAPI = {
 
 // Attendance API
 export const attendanceAPI = {
-  getAll: (params) => get('/attendance', { params }),
-  getById: (id) => get(`/attendance/${id}`),
-  create: (data) => post('/attendance', data),
-  update: (id, data) => put(`/attendance/${id}`, data),
-  delete: (id) => del(`/attendance/${id}`)
+  getDaily: (params) => get('/attendance/daily', { params }),
+  getMonthly: (params) => get('/attendance/monthly', { params }),
+  getEmployeeMonth: (employeeId, month) => get(`/attendance/employee/${employeeId}`, { params: { month } }),
+  correct: (data) => put('/attendance/correct', data),
+  revert: (data) => post('/attendance/revert', data),
+  resync: (from) => post('/attendance/resync', from ? { from } : {}),
+  exportCsv: (params) => api.get('/attendance/export', { params, responseType: 'blob' })
 };
 
 // Leave API
@@ -211,20 +287,31 @@ export const leaveAPI = {
   createPolicy: (data) => post('/leave-policies', data),
   updatePolicy: (id, data) => put(`/leave-policies/${id}`, data),
   deletePolicy: (id) => del(`/leave-policies/${id}`),
+  // Admin: decisions, calendar
+  decide: (id, data) => post(`/leave/${id}/decision`, data),
+  cancel: (id, reason) => post(`/leave/${id}/cancel`, { reason }),
+  getCalendar: (params) => get('/leave/calendar', { params }),
   // Leave balances
   getBalances: (params) => get('/leave-balances', { params }),
-  createBalance: (data) => post('/leave-balances', data),
-  updateBalance: (id, data) => put(`/leave-balances/${id}`, data),
-  deleteBalance: (id) => del(`/leave-balances/${id}`)
+  allocateBalances: (year) => post('/leave-balances/allocate', { year }),
+  adjustBalance: (id, delta, reason) => post(`/leave-balances/${id}/adjust`, { delta, reason })
 };
 
 // Payroll API
 export const payrollAPI = {
-  getAll: (params) => get('/payroll', { params }),
-  getById: (id) => get(`/payroll/${id}`),
-  create: (data) => post('/payroll', data),
-  update: (id, data) => put(`/payroll/${id}`, data),
-  delete: (id) => del(`/payroll/${id}`)
+  getRuns: (year) => get('/payroll/runs', { params: { year } }),
+  getRun: (id) => get(`/payroll/runs/${id}`),
+  run: (year, month) => post('/payroll/runs', { year, month }, { timeout: 120000 }),
+  approve: (id) => post(`/payroll/runs/${id}/approve`),
+  reopen: (id, reason) => post(`/payroll/runs/${id}/reopen`, { reason }),
+  markPaid: (id) => post(`/payroll/runs/${id}/mark-paid`),
+  deleteDraft: (id) => del(`/payroll/runs/${id}`),
+  exportCsv: (id, type) => api.get(`/payroll/runs/${id}/export`, { params: { type }, responseType: 'blob' }),
+  adjustRecord: (id, data) => patch(`/payroll/records/${id}`, data),
+  getPayslip: (recordId) => get(`/payroll/records/${recordId}/payslip`),
+  getMyPayslips: () => get('/payroll/payslips/my'),
+  saveBank: (employeeId, data) => put(`/payroll/employees/${employeeId}/bank`, data),
+  getYearlyReport: (year) => get('/payroll/reports/yearly', { params: { year } })
 };
 
 // Job Posting API
@@ -269,6 +356,7 @@ export const positionAPI = {
   getById: (id) => get(`/positions/${id}`),
   create: (data) => post('/positions', data),
   update: (id, data) => put(`/positions/${id}`, data),
+  setStatus: (id, isActive) => patch(`/positions/${id}/status`, { isActive }),
   delete: (id) => del(`/positions/${id}`)
 };
 
@@ -323,11 +411,31 @@ export const onboardingTemplateAPI = {
 
 // Reports API
 export const reportsAPI = {
-  getEmployeeStats: (params) => get('/reports/employees/stats', { params }),
-  getAttendanceReport: (params) => get('/reports/attendance', { params }),
-  getLeaveReport: (params) => get('/reports/leave', { params }),
-  getPayrollReport: (params) => get('/reports/payroll', { params }),
-  getAuditReport: (params) => get('/reports/audit', { params })
+  list: () => get('/reports'),
+  run: (key, params) => get(`/reports/${key}`, { params }),
+  exportCsv: (key, params) => api.get(`/reports/${key}/export`, { params, responseType: 'blob' })
+};
+
+export const dashboardAPI = {
+  get: () => get('/dashboard')
+};
+
+export const auditAPI = {
+  list: (params) => get('/audit-logs', { params }),
+  meta: () => get('/audit-logs/meta'),
+  getById: (id) => get(`/audit-logs/${id}`),
+  exportCsv: (params) => api.get('/audit-logs/export', { params, responseType: 'blob' })
+};
+
+export const notificationAPI = {
+  list: (params) => get('/notifications', { params }),
+  unreadCount: () => get('/notifications/unread-count'),
+  markRead: (id) => patch(`/notifications/${id}/read`),
+  markAllRead: () => post('/notifications/read-all')
+};
+
+export const searchAPI = {
+  search: (q) => get('/search', { params: { q } })
 };
 
 // User API
@@ -336,9 +444,31 @@ export const userAPI = {
   getById: (id) => get(`/users/${id}`),
   create: (data) => post('/users', data),
   update: (id, data) => put(`/users/${id}`, data),
-  delete: (id) => del(`/users/${id}`),
-  changePassword: (data) => patch('/users/change-password', data),
-  getActivity: (id, params) => get(`/users/${id}/activity`, { params })
+  changePassword: (data) => post('/auth/change-password', data),
+  // Admin: account management
+  changeRole: (id, role) => patch(`/users/${id}/role`, { role }),
+  resetPassword: (id) => post(`/users/${id}/reset-password`),
+  lock: (id, reason) => post(`/users/${id}/lock`, { reason }),
+  unlock: (id) => post(`/users/${id}/unlock`),
+  disable: (id, reason) => post(`/users/${id}/disable`, { reason }),
+  enable: (id) => post(`/users/${id}/enable`),
+  getLoginHistory: (params) => get('/users/login-history', { params })
+};
+
+// Company settings (Admin)
+export const settingsAPI = {
+  get: () => get('/settings'),
+  update: (values) => put('/settings', { values }),
+  getPermissions: () => get('/settings/permissions')
+};
+
+// Holidays
+export const holidayAPI = {
+  getByYear: (year) => get('/holidays', { params: { year } }),
+  create: (data) => post('/holidays', data),
+  update: (id, data) => put(`/holidays/${id}`, data),
+  delete: (id) => del(`/holidays/${id}`),
+  copyYear: (fromYear, toYear) => post('/holidays/copy', { fromYear, toYear })
 };
 
 // ======================= DEFAULT EXPORT =======================

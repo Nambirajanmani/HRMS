@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useForm } from 'react-hook-form';
-import { useMutation, useQuery } from 'react-query';
+import { useMutation, useQuery, useQueryClient } from 'react-query';
 import { Link } from 'react-router-dom';
 import {
   CalendarDaysIcon,
@@ -19,6 +19,7 @@ import { cn } from '../../utils/cn';
 import toast from 'react-hot-toast';
 
 const EmployeeLeaveRequest = () => {
+  const queryClient = useQueryClient();
   const [selectedLeaveType, setSelectedLeaveType] = useState('');
   const { user } = useAuth();
 
@@ -70,7 +71,7 @@ const EmployeeLeaveRequest = () => {
   // Fetch leave policies
   const { data: policiesData, isLoading: policiesLoading } = useQuery(
     'leave-policies',
-    () => leaveAPI.getPolicies(),
+    () => leaveAPI.getPolicies({ isActive: 'true', limit: 100 }),
     {
       staleTime: 10 * 60 * 1000, // Cache for 10 minutes
     }
@@ -80,13 +81,15 @@ const EmployeeLeaveRequest = () => {
   const submitLeaveMutation = useMutation(
     (data) => leaveAPI.createRequest(data),
     {
-      onSuccess: () => {
-        toast.success('Leave request submitted successfully!');
+      onSuccess: (res) => {
+        toast.success(res?.message || 'Leave request submitted');
+        queryClient.invalidateQueries('leave-history');
+        queryClient.invalidateQueries('leave-balance');
         reset();
         setSelectedLeaveType('');
       },
       onError: (error) => {
-        const message = error.response?.data?.message || 'Failed to submit leave request';
+        const message = error?.message || 'Failed to submit leave request';
         toast.error(message);
       }
     }
@@ -99,7 +102,7 @@ const EmployeeLeaveRequest = () => {
     }
 
     // Find the policy that matches the selected leave type
-    const policies = policiesData?.data || [];
+    const policies = policiesData?.data?.policies || (Array.isArray(policiesData?.data) ? policiesData.data : []);
     const selectedPolicy = policies.find(policy => policy.leaveType === data.leaveType);
 
     if (!selectedPolicy) {

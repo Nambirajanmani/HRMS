@@ -1,217 +1,137 @@
-// src/routes/departmentRoutes.js - Minimal working version
+// src/routes/departmentRoutes.js
+//   GET    /api/departments                       list (search, isActive, paging)
+//   GET    /api/departments/:id                   details: head, parent, sub-departments, designations
+//   GET    /api/departments/:id/employees         members (paging, search, includeFormer)
+//   POST   /api/departments                       create
+//   PUT    /api/departments/:id                   edit name / description / head / parent
+//   PATCH  /api/departments/:id/status            { isActive } activate or deactivate (safety checks)
+//   PATCH  /api/departments/:id/toggle-status     legacy alias of /status
+//   POST   /api/departments/:id/move-employees    { targetDepartmentId, employeeIds? }
+//   DELETE /api/departments/:id                   deactivate (departments are never hard-deleted)
 import express from 'express';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { authenticate, requirePermission } from '../middleware/auth.js';
+import { ValidationError } from '../utils/errors.js';
 import prisma from '../config/prisma.js';
+import {
+  listDepartments, getDepartment, listDepartmentEmployees, createDepartment,
+  updateDepartment, setDepartmentStatus, moveEmployees,
+} from '../services/departmentService.js';
 
 const router = express.Router();
 
-/**
- * GET /api/departments - Get all departments with pagination
- */
-router.get('/', authenticate, authorize('ADMIN', 'HR', 'MANAGER'), async (req, res) => {
+const int = (v, d, min, max) => {
+  const n = parseInt(v, 10);
+  return Number.isNaN(n) ? d : Math.min(max, Math.max(min, n));
+};
+const bool = (v) => (v === 'true' ? true : v === 'false' ? false : undefined);
+
+const view = requirePermission('departments.view');
+const manage = requirePermission('departments.manage');
+
+router.get('/', authenticate, view, async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
-    const search = req.query.search || '';
-    const sortBy = req.query.sortBy || 'name';
-    const sortOrder = req.query.sortOrder || 'asc';
-
-    const where = {};
-    if (search) {
-      where.OR = [
-        { name: { contains: search, mode: 'insensitive' } },
-        { description: { contains: search, mode: 'insensitive' } }
-      ];
-    }
-
-    const orderBy = {};
-    orderBy[sortBy] = sortOrder;
-
-    const [departments, total] = await Promise.all([
-      prisma.department.findMany({
-        where,
-        skip: (page - 1) * limit,
-        take: limit,
-        orderBy,
-        include: {
-          manager: {
-            select: {
-              id: true,
-              employeeId: true,
-              firstName: true,
-              lastName: true,
-              email: true,
-              position: { select: { title: true } }
-            }
-          },
-          parent: {
-            select: { id: true, name: true }
-          },
-          _count: {
-            select: {
-              employees: { where: { employmentStatus: 'ACTIVE' } },
-              children: { where: { isActive: true } }
-            }
-          }
-        }
-      }),
-      prisma.department.count({ where })
-    ]);
-
-    res.json({
-      status: 'success',
-      data: {
-        departments,
-        pagination: {
-          total,
-          page,
-          limit,
-          pages: Math.ceil(total / limit),
-          hasNext: page * limit < total,
-          hasPrev: page > 1
-        }
-      }
+    const data = await listDepartments({
+      page: int(req.query.page, 1, 1, 10000),
+      limit: int(req.query.limit, 10, 1, 100),
+      search: String(req.query.search || ''),
+      isActive: bool(req.query.isActive),
+      sortBy: req.query.sortBy,
+      sortOrder: req.query.sortOrder,
     });
+    res.json({ status: 'success', data });
   } catch (error) {
-    console.error('Error fetching departments:', error);
-    res.status(500).json({ error: 'Failed to fetch departments' });
+    next(error);
   }
 });
 
-/**
- * POST /api/departments - Create a new department
- */
-router.post('/', authenticate, authorize('ADMIN', 'HR'), async (req, res) => {
+router.get('/:id', authenticate, view, async (req, res, next) => {
   try {
-    const { createDepartment } = await import('../services/departmentService.js');
-
-    const department = await createDepartment({
-      data: req.body,
-      userRole: req.user.role
-    });
-
-    res.status(201).json({
-      status: 'success',
-      data: { department },
-      message: 'Department created successfully'
-    });
+    res.json({ status: 'success', data: { department: await getDepartment(req.params.id) } });
   } catch (error) {
-    console.error('Error creating department:', error);
-    if (error.name === 'ValidationError') {
-      res.status(400).json({
-        status: 'error',
-        message: error.message,
-        errors: error.errors
-      });
-    } else {
-      res.status(500).json({
-        status: 'error',
-        message: error.message || 'Failed to create department'
-      });
-    }
+    next(error);
   }
 });
 
-/**
- * PUT /api/departments/:id - Update an existing department
- */
-router.put('/:id', authenticate, authorize('ADMIN', 'HR'), async (req, res) => {
+router.get('/:id/employees', authenticate, view, async (req, res, next) => {
   try {
-    const { updateDepartment } = await import('../services/departmentService.js');
-
-    const department = await updateDepartment({
-      id: req.params.id,
-      data: req.body,
-      userRole: req.user.role
+    const data = await listDepartmentEmployees(req.params.id, {
+      page: int(req.query.page, 1, 1, 10000),
+      limit: int(req.query.limit, 20, 1, 100),
+      search: String(req.query.search || ''),
+      includeFormer: req.query.includeFormer === 'true',
     });
-
-    res.json({
-      status: 'success',
-      data: { department },
-      message: 'Department updated successfully'
-    });
+    res.json({ status: 'success', data });
   } catch (error) {
-    console.error('Error updating department:', error);
-    if (error.name === 'ValidationError' || error.name === 'NotFoundError') {
-      res.status(error.name === 'NotFoundError' ? 404 : 400).json({
-        status: 'error',
-        message: error.message,
-        errors: error.errors
-      });
-    } else {
-      res.status(500).json({
-        status: 'error',
-        message: error.message || 'Failed to update department'
-      });
-    }
+    next(error);
   }
 });
 
-/**
- * PATCH /api/departments/:id/toggle-status - Toggle department status
- */
-router.patch('/:id/toggle-status', authenticate, authorize('ADMIN', 'HR'), async (req, res) => {
+router.post('/', authenticate, manage, async (req, res, next) => {
   try {
-    const { toggleDepartmentStatus } = await import('../services/departmentService.js');
-
-    const department = await toggleDepartmentStatus({
-      id: req.params.id,
-      userRole: req.user.role
-    });
-
-    res.json({
-      status: 'success',
-      data: { department },
-      message: `Department ${department.isActive ? 'activated' : 'deactivated'} successfully`
-    });
+    const department = await createDepartment(req.body, req);
+    res.status(201).json({ status: 'success', message: 'Department created', data: { department } });
   } catch (error) {
-    console.error('Error toggling department status:', error);
-    if (error.name === 'ValidationError' || error.name === 'NotFoundError') {
-      res.status(error.name === 'NotFoundError' ? 404 : 400).json({
-        status: 'error',
-        message: error.message,
-        errors: error.errors
-      });
-    } else {
-      res.status(500).json({
-        status: 'error',
-        message: error.message || 'Failed to toggle department status'
-      });
-    }
+    next(error);
   }
 });
 
-/**
- * DELETE /api/departments/:id - Delete (deactivate) a department
- */
-router.delete('/:id', authenticate, authorize('ADMIN', 'HR'), async (req, res) => {
+router.put('/:id', authenticate, manage, async (req, res, next) => {
   try {
-    const { deleteDepartment } = await import('../services/departmentService.js');
+    if (req.body && 'isActive' in req.body) {
+      throw new ValidationError('Use the activate/deactivate action to change status', null, 'USE_STATUS_ENDPOINT');
+    }
+    const department = await updateDepartment(req.params.id, req.body, req);
+    res.json({ status: 'success', message: 'Department updated', data: { department } });
+  } catch (error) {
+    next(error);
+  }
+});
 
-    const department = await deleteDepartment({
-      id: req.params.id,
-      userRole: req.user.role
-    });
-
+router.patch('/:id/status', authenticate, manage, async (req, res, next) => {
+  try {
+    if (typeof req.body?.isActive !== 'boolean') {
+      throw new ValidationError('isActive (true/false) is required', null, 'VALIDATION_FAILED');
+    }
+    const department = await setDepartmentStatus(req.params.id, req.body.isActive, req);
     res.json({
       status: 'success',
+      message: `Department ${department.isActive ? 'activated' : 'deactivated'}`,
       data: { department },
-      message: 'Department deleted successfully'
     });
   } catch (error) {
-    console.error('Error deleting department:', error);
-    if (error.name === 'ValidationError' || error.name === 'NotFoundError') {
-      res.status(error.name === 'NotFoundError' ? 404 : 400).json({
-        status: 'error',
-        message: error.message,
-        errors: error.errors
-      });
-    } else {
-      res.status(500).json({
-        status: 'error',
-        message: error.message || 'Failed to delete department'
-      });
-    }
+    next(error);
+  }
+});
+
+router.patch('/:id/toggle-status', authenticate, manage, async (req, res, next) => {
+  try {
+    const current = await prisma.department.findUnique({ where: { id: req.params.id }, select: { isActive: true } });
+    const department = await setDepartmentStatus(req.params.id, !(current?.isActive ?? true), req);
+    res.json({
+      status: 'success',
+      message: `Department ${department.isActive ? 'activated' : 'deactivated'}`,
+      data: { department },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/:id/move-employees', authenticate, manage, async (req, res, next) => {
+  try {
+    const result = await moveEmployees(req.params.id, req.body || {}, req);
+    res.json({ status: 'success', message: `Moved ${result.moved} employee(s) to ${result.target.name}`, data: result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.delete('/:id', authenticate, manage, async (req, res, next) => {
+  try {
+    const department = await setDepartmentStatus(req.params.id, false, req);
+    res.json({ status: 'success', message: 'Department deactivated', data: { department } });
+  } catch (error) {
+    next(error);
   }
 });
 

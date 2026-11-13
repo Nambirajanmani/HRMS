@@ -22,7 +22,10 @@ const LandingPage = () => {
               </div>
               <div className="flex items-center">
                 <Link to="/login" className="text-blue-500 hover:text-blue-400 text-sm font-medium">
-                  Login 
+                  Employee Login
+                </Link>
+                <Link to="/admin/login" className="ml-6 text-blue-500 hover:text-blue-400 text-sm font-medium">
+                  Admin Login
                 </Link>
               </div>
             </div>

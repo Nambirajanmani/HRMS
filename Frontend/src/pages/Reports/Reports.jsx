@@ -1,562 +1,221 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from 'react-query'
-import { 
-  ChartBarIcon, 
-  UsersIcon, 
-  ClockIcon, 
-  CalendarDaysIcon,
-  CurrencyDollarIcon,
-  DocumentArrowDownIcon 
-} from '@heroicons/react/24/outline'
-import { reportsAPI } from '../../services/api'
+import toast from 'react-hot-toast'
+import { ArrowDownTrayIcon, DocumentChartBarIcon } from '@heroicons/react/24/outline'
+import { reportsAPI, departmentAPI, leaveAPI, saveBlob } from '../../services/api'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
-import { useAuth } from '../../contexts/AuthContext'
-import { format, subMonths } from 'date-fns'
+import { formatMoney } from '../../utils/timeAgo'
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+const STATUS_OPTIONS = [
+  ['WORKING', 'Current employees'], ['ALL', 'Everyone'], ['ACTIVE', 'Active'], ['PROBATION', 'Probation'],
+  ['ON_LEAVE', 'On leave'], ['INACTIVE', 'Inactive'], ['TERMINATED', 'Exited']
+]
+const TYPE_OPTIONS = [['FULL_TIME', 'Full time'], ['PART_TIME', 'Part time'], ['CONTRACT', 'Contract'], ['INTERN', 'Intern'], ['CONSULTANT', 'Consultant']]
+const inputClass = 'px-3 py-2 border border-gray-300 rounded-md text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500'
+const PAGE = 100
+
+const formatCell = (value, type, currency) => {
+  if (value === null || value === undefined || value === '') return '—'
+  if (type === 'money') return formatMoney(value, currency)
+  if (type === 'percent') return `${value}%`
+  if (type === 'date') return new Date(`${value}T00:00:00Z`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
+  if (type === 'number') return Number(value).toLocaleString()
+  return value
+}
+
+const Filter = ({ name, value, onChange, departments, policies }) => {
+  const set = (v) => onChange(name, v)
+  const label = (text, control) => (
+    <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">{text}{control}</label>
+  )
+  const thisYear = new Date().getFullYear()
+  switch (name) {
+    case 'departmentId':
+      return label('Department', (
+        <select className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)}>
+          <option value="">All departments</option>
+          {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      ))
+    case 'policyId':
+      return label('Leave type', (
+        <select className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)}>
+          <option value="">All leave types</option>
+          {policies.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      ))
+    case 'employmentStatus':
+      return label('Status', (
+        <select className={inputClass} value={value || 'WORKING'} onChange={(e) => set(e.target.value)}>
+          {STATUS_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      ))
+    case 'employmentType':
+      return label('Employment type', (
+        <select className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)}>
+          <option value="">All types</option>
+          {TYPE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      ))
+    case 'month':
+      return label('Month', <input type="month" className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)} />)
+    case 'year':
+      return label('Year', (
+        <select className={inputClass} value={value || thisYear} onChange={(e) => set(e.target.value)}>
+          {Array.from({ length: 6 }, (_, i) => thisYear + 1 - i).map((y) => <option key={y} value={y}>{y}</option>)}
+        </select>
+      ))
+    case 'from':
+      return label('From', <input type="date" className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)} />)
+    case 'to':
+      return label('To', <input type="date" className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)} />)
+    default:
+      return null
+  }
+}
+
+// Payroll register filters by year + optional month number
+const PayrollMonthFilter = ({ value, onChange }) => (
+  <label className="flex flex-col gap-1 text-xs font-medium text-gray-600">Month
+    <select className={inputClass} value={value || ''} onChange={(e) => onChange('month', e.target.value)}>
+      <option value="">Whole year</option>
+      {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
+    </select>
+  </label>
+)
 
 const Reports = () => {
-  const [activeTab, setActiveTab] = useState('employees')
-  const [dateRange, setDateRange] = useState({
-    startDate: format(subMonths(new Date(), 1), 'yyyy-MM-dd'),
-    endDate: format(new Date(), 'yyyy-MM-dd')
+  const [key, setKey] = useState(null)
+  const [filters, setFilters] = useState({})
+  const [shown, setShown] = useState(PAGE)
+  const [exporting, setExporting] = useState(false)
+
+  const { data: listRes, isLoading: listLoading } = useQuery('reports-list', reportsAPI.list, { staleTime: 5 * 60 * 1000 })
+  const reports = listRes?.data?.reports || []
+  const current = reports.find((r) => r.key === key)
+
+  const { data: deptRes } = useQuery(['departments', 'report-filter'], () => departmentAPI.getAll({ limit: 100 }), { staleTime: 5 * 60 * 1000 })
+  const { data: polRes } = useQuery(['leave-policies', 'report-filter'], () => leaveAPI.getPolicies({ limit: 100 }), { staleTime: 5 * 60 * 1000, enabled: key === 'leave' })
+  const departments = deptRes?.data?.departments || []
+  const policies = polRes?.data?.policies || []
+
+  useEffect(() => { if (!key && reports.length) setKey(reports[0].key) }, [reports, key])
+  useEffect(() => { if (current) { setFilters(current.defaults || {}); setShown(PAGE) } }, [current])
+
+  const params = useMemo(() => Object.fromEntries(Object.entries(filters).filter(([, v]) => v !== '' && v !== undefined && v !== null)), [filters])
+  const { data: runRes, isLoading, isFetching, error } = useQuery(['report', key, params], () => reportsAPI.run(key, params), {
+    enabled: !!current, keepPreviousData: true, retry: false
   })
-  const { hasPermission } = useAuth()
+  const result = runRes?.data?.key === key ? runRes.data : null
 
-  const tabs = [
-    { id: 'employees', name: 'Employee Reports', icon: UsersIcon },
-    { id: 'attendance', name: 'Attendance Reports', icon: ClockIcon },
-    { id: 'leave', name: 'Leave Reports', icon: CalendarDaysIcon },
-    { id: 'payroll', name: 'Payroll Reports', icon: CurrencyDollarIcon },
-  ]
+  const onFilter = (name, value) => { setFilters((f) => ({ ...f, [name]: value })); setShown(PAGE) }
 
-  // Employee Stats Query
-  const { data: employeeStats, isLoading: employeeLoading } = useQuery(
-    ['employee-stats', dateRange],
-    () => reportsAPI.getEmployeeStats(dateRange),
-    {
-      enabled: activeTab === 'employees'
+  const doExport = async () => {
+    setExporting(true)
+    try {
+      const blob = await reportsAPI.exportCsv(key, params)
+      saveBlob(blob, `${key}-${new Date().toISOString().slice(0, 10)}.csv`)
+    } catch (err) {
+      toast.error(err?.message || 'Export failed')
+    } finally {
+      setExporting(false)
     }
-  )
-
-  // Attendance Report Query
-  const { data: attendanceReport, isLoading: attendanceLoading } = useQuery(
-    ['attendance-report', dateRange],
-    () => reportsAPI.getAttendanceReport(dateRange),
-    {
-      enabled: activeTab === 'attendance'
-    }
-  )
-
-  // Leave Report Query
-  const { data: leaveReport, isLoading: leaveLoading } = useQuery(
-    ['leave-report', dateRange],
-    () => reportsAPI.getLeaveReport({ year: new Date().getFullYear() }),
-    {
-      enabled: activeTab === 'leave'
-    }
-  )
-
-  // Payroll Report Query
-  const { data: payrollReport, isLoading: payrollLoading } = useQuery(
-    ['payroll-report', dateRange],
-    () => reportsAPI.getPayrollReport(dateRange),
-    {
-      enabled: activeTab === 'payroll'
-    }
-  )
-
-  const handleExportReport = (type) => {
-    // This would typically generate and download a report file
-    console.log('Exporting report:', type)
-    // Implementation would depend on backend API
   }
 
-  const renderEmployeeReport = () => {
-    if (employeeLoading) return <LoadingSpinner size="lg" />
-    
-    const stats = employeeStats?.data?.stats
-
-    return (
-      <div className="space-y-6">
-        {/* Overview Cards */}
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-blue-500 p-3 rounded-lg">
-                    <UsersIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Employees</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {stats?.overview?.totalEmployees || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-green-500 p-3 rounded-lg">
-                    <UsersIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Active Employees</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {stats?.overview?.activeEmployees || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-yellow-500 p-3 rounded-lg">
-                    <CalendarDaysIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">On Leave</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {stats?.overview?.onLeaveEmployees || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-red-500 p-3 rounded-lg">
-                    <UsersIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Terminated</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {stats?.overview?.terminatedEmployees || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Department Breakdown */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-medium text-gray-900">Employees by Department</h3>
-          </div>
-          <div className="card-content">
-            <div className="space-y-4">
-              {stats?.byDepartment?.map((dept) => (
-                <div key={dept.departmentName} className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-900">{dept.departmentName}</span>
-                  <span className="text-sm text-gray-500">{dept.count} employees</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Employment Type Breakdown */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-medium text-gray-900">Employment Types</h3>
-          </div>
-          <div className="card-content">
-            <div className="space-y-4">
-              {stats?.byEmploymentType?.map((type) => (
-                <div key={type.type} className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-900">{type.type.replace('_', ' ')}</span>
-                  <span className="text-sm text-gray-500">{type.count} employees</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  const renderAttendanceReport = () => {
-    if (attendanceLoading) return <LoadingSpinner size="lg" />
-    
-    const report = attendanceReport?.data?.report
-
-    return (
-      <div className="space-y-6">
-        {/* Summary Cards */}
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-blue-500 p-3 rounded-lg">
-                    <ClockIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Records</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {report?.summary?.totalRecords || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-green-500 p-3 rounded-lg">
-                    <ClockIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Hours</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {Math.round(report?.summary?.totalHoursWorked || 0)}h
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-yellow-500 p-3 rounded-lg">
-                    <ClockIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Overtime Hours</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {Math.round(report?.summary?.totalOvertimeHours || 0)}h
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-purple-500 p-3 rounded-lg">
-                    <ClockIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Avg Hours/Day</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {Math.round(report?.summary?.averageHoursPerDay || 0)}h
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Status Breakdown */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-medium text-gray-900">Attendance by Status</h3>
-          </div>
-          <div className="card-content">
-            <div className="space-y-4">
-              {report?.byStatus?.map((status) => (
-                <div key={status.status} className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-900">{status.status.replace('_', ' ')}</span>
-                  <span className="text-sm text-gray-500">{status.count} records</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  const renderLeaveReport = () => {
-    if (leaveLoading) return <LoadingSpinner size="lg" />
-    
-    const report = leaveReport?.data?.report
-
-    return (
-      <div className="space-y-6">
-        {/* Summary Cards */}
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-blue-500 p-3 rounded-lg">
-                    <CalendarDaysIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Requests</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {report?.summary?.totalRequests || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-green-500 p-3 rounded-lg">
-                    <CalendarDaysIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Days</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {report?.summary?.totalDays || 0}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Leave by Type */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-medium text-gray-900">Leave by Type</h3>
-          </div>
-          <div className="card-content">
-            <div className="space-y-4">
-              {report?.byType?.map((type) => (
-                <div key={type.policyName} className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-900">{type.policyName}</span>
-                  <div className="text-right">
-                    <div className="text-sm text-gray-900">{type.totalDays} days</div>
-                    <div className="text-xs text-gray-500">{type.totalRequests} requests</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Leave by Status */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-medium text-gray-900">Leave by Status</h3>
-          </div>
-          <div className="card-content">
-            <div className="space-y-4">
-              {report?.byStatus?.map((status) => (
-                <div key={status.status} className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-900">{status.status}</span>
-                  <span className="text-sm text-gray-500">{status.count} requests</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  const renderPayrollReport = () => {
-    if (payrollLoading) return <LoadingSpinner size="lg" />
-    
-    const report = payrollReport?.data?.report
-
-    const formatCurrency = (amount) => {
-      return new Intl.NumberFormat('en-US', {
-        style: 'currency',
-        currency: 'USD'
-      }).format(amount)
-    }
-
-    return (
-      <div className="space-y-6">
-        {/* Summary Cards */}
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-green-500 p-3 rounded-lg">
-                    <CurrencyDollarIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Net Pay</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {formatCurrency(report?.summary?.totalNetPay || 0)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-blue-500 p-3 rounded-lg">
-                    <CurrencyDollarIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Base Salary</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {formatCurrency(report?.summary?.totalBaseSalary || 0)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-yellow-500 p-3 rounded-lg">
-                    <CurrencyDollarIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Bonuses</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {formatCurrency(report?.summary?.totalBonuses || 0)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-content">
-              <div className="flex items-center">
-                <div className="flex-shrink-0">
-                  <div className="bg-red-500 p-3 rounded-lg">
-                    <CurrencyDollarIcon className="h-6 w-6 text-white" />
-                  </div>
-                </div>
-                <div className="ml-5">
-                  <p className="text-sm font-medium text-gray-500">Total Deductions</p>
-                  <p className="text-2xl font-semibold text-gray-900">
-                    {formatCurrency(report?.summary?.totalDeductions || 0)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  if (!hasPermission(['ADMIN', 'HR', 'MANAGER'])) {
-    return (
-      <div className="text-center py-12">
-        <ChartBarIcon className="mx-auto h-12 w-12 text-gray-400" />
-        <h3 className="mt-2 text-sm font-medium text-gray-900">Access Denied</h3>
-        <p className="mt-1 text-sm text-gray-500">
-          You don't have permission to view reports.
-        </p>
-      </div>
-    )
-  }
+  if (listLoading) return <div className="flex justify-center py-24"><LoadingSpinner size="lg" /></div>
 
   return (
     <div className="space-y-6">
-      <div className="sm:flex sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">Reports & Analytics</h1>
-          <p className="mt-1 text-sm text-gray-500">
-            View comprehensive reports and analytics
-          </p>
-        </div>
-        <div className="mt-4 sm:mt-0">
-          <button
-            onClick={() => handleExportReport(activeTab)}
-            className="btn-primary"
-          >
-            <DocumentArrowDownIcon className="h-5 w-5 mr-2" />
-            Export Report
-          </button>
-        </div>
+      <div>
+        <h1 className="text-2xl font-bold text-gray-900">Reports</h1>
+        <p className="mt-1 text-sm text-gray-600">Pick a report, adjust the filters, and export exactly what you see to CSV.</p>
       </div>
 
-      {/* Date Range Filter */}
-      <div className="card">
-        <div className="card-content">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div>
-              <label className="block text-sm font-medium text-gray-700">Start Date</label>
-              <input
-                type="date"
-                className="input mt-1"
-                value={dateRange.startDate}
-                onChange={(e) => setDateRange({ ...dateRange, startDate: e.target.value })}
-              />
+      <div className="flex flex-wrap gap-2" role="tablist">
+        {reports.map((r) => (
+          <button key={r.key} type="button" role="tab" aria-selected={r.key === key} onClick={() => setKey(r.key)}
+            className={`px-3 py-2 rounded-md text-sm border ${r.key === key ? 'bg-indigo-600 border-indigo-600 text-white' : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'}`}>
+            {r.title}
+          </button>
+        ))}
+      </div>
+
+      {current && (
+        <section className="bg-white rounded-lg border border-gray-200 shadow-sm">
+          <div className="p-5 border-b border-gray-100 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2"><DocumentChartBarIcon className="h-5 w-5 text-gray-400" />{current.title}</h2>
+                <p className="text-sm text-gray-600">{current.description}</p>
+              </div>
+              <button type="button" onClick={doExport} disabled={exporting || !result}
+                className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+                <ArrowDownTrayIcon className="h-4 w-4 mr-1" />{exporting ? 'Exporting…' : 'Export CSV'}
+              </button>
             </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700">End Date</label>
-              <input
-                type="date"
-                className="input mt-1"
-                value={dateRange.endDate}
-                onChange={(e) => setDateRange({ ...dateRange, endDate: e.target.value })}
-              />
-            </div>
-            <div className="flex items-end">
-              <button className="btn-outline w-full">Apply Filter</button>
+            <div className="flex flex-wrap items-end gap-3">
+              {current.filters.map((f) => (
+                f === 'month' && key === 'payroll'
+                  ? <PayrollMonthFilter key={f} value={filters.month} onChange={onFilter} />
+                  : <Filter key={f} name={f} value={filters[f]} onChange={onFilter} departments={departments} policies={policies} />
+              ))}
+              {isFetching && <span className="pb-2 text-xs text-gray-500">Updating…</span>}
             </div>
           </div>
-        </div>
-      </div>
 
-      {/* Tabs */}
-      <div className="border-b border-gray-200">
-        <nav className="-mb-px flex space-x-8">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={`py-2 px-1 border-b-2 font-medium text-sm flex items-center ${
-                activeTab === tab.id
-                  ? 'border-primary-500 text-primary-600'
-                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-              }`}
-            >
-              <tab.icon className="h-5 w-5 mr-2" />
-              {tab.name}
-            </button>
-          ))}
-        </nav>
-      </div>
-
-      {/* Tab Content */}
-      <div>
-        {activeTab === 'employees' && renderEmployeeReport()}
-        {activeTab === 'attendance' && renderAttendanceReport()}
-        {activeTab === 'leave' && renderLeaveReport()}
-        {activeTab === 'payroll' && renderPayrollReport()}
-      </div>
+          {error ? (
+            <p className="p-8 text-center text-sm text-rose-700">{error.message || 'The report could not be generated.'}</p>
+          ) : isLoading || !result ? (
+            <div className="py-16 flex justify-center"><LoadingSpinner /></div>
+          ) : (
+            <>
+              <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-px bg-gray-100 border-b border-gray-100">
+                {result.summary.map((s) => (
+                  <div key={s.label} className="bg-white px-5 py-3" title={s.hint}>
+                    <dt className="text-xs text-gray-500">{s.label}</dt>
+                    <dd className="text-lg font-semibold text-gray-900 tabular-nums">{s.type === 'money' ? formatMoney(s.value, result.currency) : s.value}</dd>
+                  </div>
+                ))}
+              </dl>
+              {result.note && <p className="px-5 py-2 text-xs text-gray-600 bg-gray-50 border-b border-gray-100">{result.note}</p>}
+              {result.rows.length === 0 ? (
+                <p className="py-16 text-center text-sm text-gray-500">No rows match these filters.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="min-w-full text-sm">
+                    <thead className="bg-gray-50">
+                      <tr>
+                        {result.columns.map((c) => (
+                          <th key={c.key} scope="col" className={`px-4 py-2 font-medium text-gray-600 whitespace-nowrap ${['number', 'money', 'percent'].includes(c.type) ? 'text-right' : 'text-left'}`}>{c.label}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {result.rows.slice(0, shown).map((r, i) => (
+                        // eslint-disable-next-line react/no-array-index-key
+                        <tr key={i} className="hover:bg-gray-50">
+                          {result.columns.map((c) => (
+                            <td key={c.key} className={`px-4 py-2 whitespace-nowrap ${['number', 'money', 'percent'].includes(c.type) ? 'text-right tabular-nums' : 'text-gray-800'}`}>
+                              {formatCell(r[c.key], c.type, result.currency)}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div className="px-5 py-3 text-xs text-gray-500 flex items-center justify-between border-t border-gray-100">
+                    <span>Showing {Math.min(shown, result.rows.length)} of {result.rows.length} rows. The export always includes every row.</span>
+                    {shown < result.rows.length && (
+                      <button type="button" onClick={() => setShown((s) => s + PAGE)} className="text-indigo-600 hover:text-indigo-800">Show more</button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
     </div>
   )
 }

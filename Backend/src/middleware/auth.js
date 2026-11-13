@@ -3,6 +3,7 @@ import { AuthenticationError, AuthorizationError, ValidationError } from '../uti
 import { verifyAccessToken } from '../utils/authUtils.js';
 import logger from '../utils/logger.js';
 import prisma from '../config/prisma.js';
+import { PERMISSIONS, can } from '../config/permissions.js';
 
 // Helper for environment variables
 const getEnvVariable = (key, defaultValue) => {
@@ -39,6 +40,7 @@ const authenticate = async (req, res, next) => {
         email: true,
         role: true,
         isActive: true,
+        mustChangePassword: true,
         employee: {
           select: {
             id: true,
@@ -57,6 +59,16 @@ const authenticate = async (req, res, next) => {
         status: authError.status,
         message: authError.message,
         code: authError.code
+      });
+    }
+
+    // Temporary password: only allow what's needed to set a new one
+    const allowedWhilePending = ['/api/auth/me', '/api/auth/change-password', '/api/auth/logout'];
+    if (user.mustChangePassword && !allowedWhilePending.includes(req.originalUrl.split('?')[0])) {
+      return res.status(403).json({
+        status: 'error',
+        message: 'You must change your temporary password before continuing',
+        code: 'PASSWORD_CHANGE_REQUIRED'
       });
     }
 
@@ -95,6 +107,24 @@ const authorize = (...roles) => {
     }
 
     next();
+  };
+};
+
+// Permission-based authorization (see src/config/permissions.js).
+// Passes if the user's role has ANY of the given permissions.
+const requirePermission = (...permissions) => {
+  for (const p of permissions) {
+    if (!PERMISSIONS[p]) throw new Error(`Unknown permission "${p}" used in route`);
+  }
+  return (req, res, next) => {
+    if (!req.user) {
+      return next(new AuthenticationError('Authentication required', null, 'AUTH_REQUIRED'));
+    }
+    if (permissions.some((p) => can(req.user.role, p))) {
+      return next();
+    }
+    logger.warn('Permission denied', { userId: req.user.id, role: req.user.role, permissions, url: req.originalUrl });
+    return next(new AuthorizationError('You do not have permission to perform this action', null, 'INSUFFICIENT_PERMISSIONS'));
   };
 };
 
@@ -147,4 +177,4 @@ const authorizeEmployee = async (req, res, next) => {
   }
 };
 
-export { authenticate, authorize, authorizeEmployee };
+export { authenticate, authorize, authorizeEmployee, requirePermission };

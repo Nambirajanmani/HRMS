@@ -1,19 +1,20 @@
 import express from "express";
-import { authenticate, authorize } from "../middleware/auth.js";
+import { authenticate, requirePermission } from '../middleware/auth.js';
 import logger from "../utils/logger.js";
 const router = express.Router();
-import timeService from "../services/timeService.js";
+import timeService, { TimeEntryError } from "../services/timeService.js";
+import { can } from "../config/permissions.js";
 import prisma from "../config/prisma.js";
 
 /**
  * GET /api/employees/time/:userId
  * Get all time entries for a user (employee can only see their own)
  */
-router.get("/time/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN', 'HR', 'MANAGER'), async (req, res) => {
+router.get("/time/:userId", authenticate, requirePermission('attendance.view', 'attendance.view.own'), async (req, res) => {
   const { userId } = req.params;
   try {
     // Employees can only see their own time entries
-    if (req.user.role === 'EMPLOYEE' && req.user.id !== userId) {
+    if (req.user.id !== userId && !can(req.user.role, 'attendance.manage')) {
       return res.status(403).json({ 
         status: 'error',
         message: "You can only view your own time entries",
@@ -57,11 +58,11 @@ router.get("/time/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN', 'HR', '
  * POST /api/employees/time/checkin/:userId
  * Record check-in for an employee
  */
-router.post("/time/checkin/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN'), async (req, res) => {
+router.post("/time/checkin/:userId", authenticate, requirePermission('attendance.checkin.self'), async (req, res) => {
   const { userId } = req.params;
   try {
     // Employees can only check in themselves (unless admin)
-    if (req.user.role === 'EMPLOYEE' && req.user.id !== userId) {
+    if (req.user.id !== userId && !can(req.user.role, 'attendance.manage')) {
       return res.status(403).json({ 
         status: 'error',
         message: "You can only check yourself in",
@@ -91,6 +92,9 @@ router.post("/time/checkin/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN'
     });
   } catch (error) {
     logger.error("Error during check-in:", { error: error.message, userId });
+    if (error instanceof TimeEntryError) {
+      return res.status(400).json({ status: 'error', message: error.message, code: 'ALREADY_CHECKED_IN' });
+    }
     res.status(500).json({ 
       status: 'error',
       message: "Internal server error",
@@ -103,11 +107,11 @@ router.post("/time/checkin/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN'
  * POST /api/employees/time/checkout/:userId
  * Record check-out for an employee
  */
-router.post("/time/checkout/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN'), async (req, res) => {
+router.post("/time/checkout/:userId", authenticate, requirePermission('attendance.checkin.self'), async (req, res) => {
   const { userId } = req.params;
   try {
     // Employees can only check themselves out (unless admin)
-    if (req.user.role === 'EMPLOYEE' && req.user.id !== userId) {
+    if (req.user.id !== userId && !can(req.user.role, 'attendance.manage')) {
       return res.status(403).json({ 
         status: 'error',
         message: "You can only check yourself out",
@@ -137,7 +141,7 @@ router.post("/time/checkout/:userId", authenticate, authorize('EMPLOYEE', 'ADMIN
     });
   } catch (error) {
     logger.error("Error during check-out:", { error: error.message, userId });
-    if (error.message === "No active check-in found for the user") {
+    if (error instanceof TimeEntryError) {
       return res.status(400).json({ 
         status: 'error',
         message: error.message,

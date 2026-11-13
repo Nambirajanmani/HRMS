@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -14,6 +14,10 @@ model User {
   role                 Role           @default(EMPLOYEE)
   isActive             Boolean        @default(true)
   lastLoginAt          DateTime?
+  mustChangePassword   Boolean        @default(false)
+  failedLoginAttempts  Int            @default(0)
+  lockedUntil          DateTime?
+  passwordChangedAt    DateTime?
   passwordResetToken   String?
   passwordResetExpires DateTime?
   createdAt            DateTime       @default(now())
@@ -26,6 +30,8 @@ model User {
   employee             Employee?
   notifications        Notification[]
   refreshTokens        RefreshToken[]
+  loginHistory         LoginHistory[]
+  payrollRunsApproved  PayrollRun[]   @relation("PayrollApprovedBy")
 
   @@map("users")
 }
@@ -110,6 +116,7 @@ model Employee {
   reviewsGiven             PerformanceReview[]  @relation("ReviewerReviews")
   trainingRecords          TrainingRecord[]
   timeEntries              TimeEntry[]
+  salaryStructure          SalaryStructure?
 
   @@map("employees")
 }
@@ -171,11 +178,17 @@ model Attendance {
   notes         String?
   location      String?
   ipAddress     String?
+  // AUTO = calculated from check-ins; MANUAL = set by an Admin correction (never overwritten)
+  source           String        @default("AUTO")
+  correctionReason String?
+  correctedById    String?
+  correctedAt      DateTime?
   createdAt     DateTime         @default(now())
   updatedAt     DateTime         @updatedAt
   employee      Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   @@unique([employeeId, date])
+  @@index([date])
   @@map("attendance")
 }
 
@@ -229,6 +242,10 @@ model LeaveRequest {
   rejectionReason    String?
   cancelledAt        DateTime?
   cancellationReason String?
+  // Who decided (a login account; Admins have no employee record) and their comment
+  decidedByUserId    String?
+  decisionComment    String?
+  overridden         Boolean     @default(false)
   attachments        Json        @default("[]")
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
@@ -236,6 +253,8 @@ model LeaveRequest {
   employee           Employee    @relation("EmployeeLeaveRequests", fields: [employeeId], references: [id], onDelete: Cascade)
   policy             LeavePolicy @relation(fields: [policyId], references: [id])
 
+  @@index([status])
+  @@index([startDate, endDate])
   @@map("leave_requests")
 }
 
@@ -251,6 +270,15 @@ model PayrollRecord {
   deductions     Float         @default(0)
   tax            Float         @default(0)
   netPay         Float
+  grossPay       Float?
+  workingDays    Float?
+  paidDays       Float?
+  lopDays        Float?
+  payrollRunId   String?
+  payrollRun     PayrollRun?   @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  // Line-by-line calculation shown on the payslip (earnings, deductions, days)
+  breakdown      Json?
+  adjustmentNote String?
   status         PayrollStatus @default(DRAFT)
   processedAt    DateTime?
   paidAt         DateTime?
@@ -259,6 +287,7 @@ model PayrollRecord {
   updatedAt      DateTime      @updatedAt
   employee       Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
+  @@unique([payrollRunId, employeeId])
   @@map("payroll_records")
 }
 
@@ -499,6 +528,10 @@ model AuditLog {
   timestamp  DateTime    @default(now())
   user       User?       @relation(fields: [userId], references: [id])
 
+  @@index([timestamp])
+  @@index([resource, resourceId])
+  @@index([userId])
+
   @@map("audit_logs")
 }
 
@@ -507,9 +540,13 @@ model Notification {
   userId    String
   message   String
   isRead    Boolean  @default(false)
+  type      String?
+  link      String?
   meta      Json?
   createdAt DateTime @default(now())
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
 
   @@map("notifications")
 }
@@ -563,6 +600,7 @@ enum EmploymentStatus {
 }
 
 enum LeaveType {
+  CASUAL
   ANNUAL
   SICK
   MATERNITY
@@ -615,6 +653,7 @@ enum ApplicationStatus {
 enum PayrollStatus {
   DRAFT
   PROCESSED
+  APPROVED
   PAID
   CANCELLED
 }
@@ -649,4 +688,84 @@ enum AuditAction {
   LOGIN
   LOGOUT
   PASSWORD_CHANGE
+  APPROVE
+  REJECT
+  LOCK
+  UNLOCK
+}
+// ---------------------------------------------------------------------------
+// Admin portal (Phase 1) structures
+// ---------------------------------------------------------------------------
+
+model LoginHistory {
+  id        String   @id @default(uuid())
+  userId    String?
+  email     String
+  success   Boolean
+  reason    String?
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+  @@map("login_history")
+}
+
+model Holiday {
+  id          String   @id @default(uuid())
+  name        String
+  date        DateTime
+  year        Int
+  isOptional  Boolean  @default(false)
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([date, name])
+  @@index([year])
+  @@map("holidays")
+}
+
+model SalaryStructure {
+  id               String   @id @default(uuid())
+  employeeId       String   @unique
+  basic            Float
+  hra              Float    @default(0)
+  conveyance       Float    @default(0)
+  specialAllowance Float    @default(0)
+  otherAllowances  Float    @default(0)
+  providentFund    Float    @default(0)
+  professionalTax  Float    @default(0)
+  incomeTax        Float    @default(0)
+  otherDeductions  Float    @default(0)
+  effectiveFrom    DateTime
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  employee         Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@map("salary_structures")
+}
+
+model PayrollRun {
+  id               String          @id @default(uuid())
+  month            Int
+  year             Int
+  status           PayrollStatus   @default(DRAFT)
+  totalGross       Float           @default(0)
+  totalDeductions  Float           @default(0)
+  totalNet         Float           @default(0)
+  employeeCount    Int             @default(0)
+  approvedById     String?
+  approvedAt       DateTime?
+  lockedAt         DateTime?
+  notes            String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  approvedBy       User?           @relation("PayrollApprovedBy", fields: [approvedById], references: [id])
+  records          PayrollRecord[]
+
+  @@unique([month, year])
+  @@map("payroll_runs")
 }

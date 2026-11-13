@@ -5,18 +5,21 @@ import ProtectedRoute from './components/Layout/ProtectedRoute';
 import ErrorBoundary from './components/Layout/ErrorBoundary';
 import LandingPage from './pages/LandingPage';
 import Login from './pages/Auth/Login';
+import ChangePassword from './pages/Auth/ChangePassword';
 import Dashboard from './pages/Dashboard/Dashboard';
 import Employees from './pages/Employees/Employees';
 import EmployeeDetail from './pages/Employees/EmployeeDetail';
 import CreateEmployee from './pages/Employees/CreateEmployee';
 import EditEmployee from './pages/Employees/EditEmployee';
 import Departments from './pages/Departments/Departments';
+import DepartmentDetail from './pages/Departments/DepartmentDetail';
 import Attendance from './pages/Attendance/Attendance';
 import LeaveRequests from './pages/Leave/LeaveRequests';
 import Payroll from './pages/Payroll/Payroll';
 import Performance from './pages/Performance/Performance';
 import Reports from './pages/Reports/Reports';
 import Settings from './pages/Settings/Settings';
+import Users from './pages/Users/Users';
 import Profile from './pages/Profile/Profile';
 import JobPostings from './pages/JobPostings/JobPostings';
 import JobApplications from './pages/JobApplications/JobApplications';
@@ -25,11 +28,13 @@ import TrainingPrograms from './pages/Training/TrainingPrograms';
 import TrainingRecords from './pages/Training/TrainingRecords';
 import OnboardingTasks from './pages/Onboarding/OnboardingTasks';
 import Documents from './pages/Documents/Documents';
-import Analytics from './pages/Analytics/Analytics';
+import AuditLog from './pages/Audit/AuditLog';
+import Notifications from './pages/Notifications/Notifications';
 import LoadingSpinner from './components/UI/LoadingSpinner';
 import UserDashboard from './pages/user/dashboard';
 import EmployeeLeaveRequest from './pages/user/leaverequest';
-import Time from './pages/user/time'; // Changed to uppercase 'Time'
+import Time from './pages/user/time';
+import EmployeePayslips from './pages/user/payslips'; // Changed to uppercase 'Time'
 
 function App() {
   const { user, loading } = useAuth();
@@ -47,9 +52,19 @@ function App() {
       <ErrorBoundary>
         <Routes>
           <Route path="/" element={<LandingPage />} />
-          <Route path="/login" element={<Login />} />
+          <Route path="/login" element={<Login portal="employee" />} />
+          <Route path="/admin/login" element={<Login portal="admin" />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+      </ErrorBoundary>
+    );
+  }
+
+  // First login with a temporary password: nothing else is reachable until it's changed
+  if (user.mustChangePassword) {
+    return (
+      <ErrorBoundary>
+        <ChangePassword forced />
       </ErrorBoundary>
     );
   }
@@ -129,6 +144,14 @@ function App() {
             } 
           />
           <Route
+            path="/departments/:id"
+            element={
+              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
+                <DepartmentDetail />
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/user/time"
             element={ 
               <ProtectedRoute requiredRoles={['employee']}>
@@ -141,7 +164,7 @@ function App() {
           <Route 
             path="/attendance" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <Attendance />
               </ProtectedRoute>
             } 
@@ -149,7 +172,7 @@ function App() {
           <Route 
             path="/leave" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <LeaveRequests />
               </ProtectedRoute>
             } 
@@ -158,7 +181,7 @@ function App() {
           <Route 
             path="/payroll" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <Payroll />
               </ProtectedRoute>
             } 
@@ -171,21 +194,39 @@ function App() {
               </ProtectedRoute>
             } 
           />
-          <Route 
-            path="/reports" 
+          <Route
+            path="/reports"
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <Reports />
               </ProtectedRoute>
-            } 
+            }
           />
-          <Route 
-            path="/analytics" 
+          {/* The old analytics page showed sample data; reports replace it */}
+          <Route path="/analytics" element={<Navigate to="/reports" replace />} />
+          <Route
+            path="/audit-log"
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
-                <Analytics />
+              <ProtectedRoute requiredRoles={['admin']}>
+                <AuditLog />
               </ProtectedRoute>
-            } 
+            }
+          />
+          <Route
+            path="/notifications"
+            element={
+              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+                <Notifications />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/users"
+            element={
+              <ProtectedRoute requiredRoles={['admin']}>
+                <Users />
+              </ProtectedRoute>
+            }
           />
           <Route 
             path="/settings" 
@@ -259,15 +300,26 @@ function App() {
               </ProtectedRoute>
             } 
           />
-          <Route path="/profile" element={<Profile />} />
           <Route
-            path="/login"
+            path="/user/payslips"
             element={
-              (user?.role || '').toLowerCase() === 'employee'
-                ? <Navigate to="/user/dashboard" replace />
-                : <Navigate to="/dashboard" replace />
+              <ProtectedRoute requiredRoles={['employee']}>
+                <EmployeePayslips />
+              </ProtectedRoute>
             }
           />
+          <Route path="/profile" element={<Profile />} />
+          {['/login', '/admin/login'].map((path) => (
+            <Route
+              key={path}
+              path={path}
+              element={
+                (user?.role || '').toLowerCase() === 'employee'
+                  ? <Navigate to="/user/dashboard" replace />
+                  : <Navigate to="/dashboard" replace />
+              }
+            />
+          ))}
           
           {/* Catch all route - redirect based on role */}
           <Route 

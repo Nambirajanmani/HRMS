@@ -1,5 +1,5 @@
 import jwt from 'jsonwebtoken';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { ValidationError, AuthenticationError } from './errors.js';
 import logger from './logger.js';
 
@@ -40,15 +40,25 @@ const getEnvVariable = (key, defaultValue) => {
   return value;
 };
 
+// Signing secrets must be configured; a hardcoded fallback would let anyone forge tokens.
+const requireSecret = (key) => {
+  const value = process.env[key];
+  if (!value || value.length < 32) {
+    throw new Error(`${key} is missing or too short (min 32 chars). Set it in Backend/.env`);
+  }
+  return value;
+};
+
 // Generate access and refresh tokens
 export const generateTokens = (payload) => {
   validatePayload(payload, payloadSchema.generate);
 
   const accessToken = jwt.sign(
     payload,
-    getEnvVariable('JWT_ACCESS_SECRET', 'default_access_secret'),
+    requireSecret('JWT_ACCESS_SECRET'),
     {
       expiresIn: getEnvVariable('JWT_ACCESS_EXPIRES_IN', '15m'),
+      jwtid: randomUUID(), // unique per token, so two tokens issued in the same second never collide
       issuer: 'hrms-backend',
       audience: 'hrms-client',
     }
@@ -56,9 +66,10 @@ export const generateTokens = (payload) => {
 
   const refreshToken = jwt.sign(
     payload,
-    getEnvVariable('JWT_REFRESH_SECRET', 'default_refresh_secret'),
+    requireSecret('JWT_REFRESH_SECRET'),
     {
       expiresIn: getEnvVariable('JWT_REFRESH_EXPIRES_IN', '7d'),
+      jwtid: randomUUID(),
       issuer: 'hrms-backend',
       audience: 'hrms-client',
     }
@@ -73,7 +84,7 @@ export const verifyAccessToken = (token) => {
     throw new AuthenticationError('Invalid access token', ['Token is missing or not a string'], 'INVALID_TOKEN');
   }
   try {
-    return jwt.verify(token, getEnvVariable('JWT_ACCESS_SECRET', 'default_access_secret'), {
+    return jwt.verify(token, requireSecret('JWT_ACCESS_SECRET'), {
       issuer: 'hrms-backend',
       audience: 'hrms-client',
     });
@@ -91,7 +102,7 @@ export const verifyRefreshToken = (token) => {
     throw new AuthenticationError('Invalid refresh token', ['Token is missing or not a string'], 'INVALID_TOKEN');
   }
   try {
-    return jwt.verify(token, getEnvVariable('JWT_REFRESH_SECRET', 'default_refresh_secret'), {
+    return jwt.verify(token, requireSecret('JWT_REFRESH_SECRET'), {
       issuer: 'hrms-backend',
       audience: 'hrms-client',
     });

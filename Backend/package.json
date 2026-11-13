@@ -10,8 +10,12 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:seed": "node prisma/seed.js",
     "prisma:studio": "prisma studio",
-    "test": "jest",
-    "test:watch": "jest --watch"
+    "test": "node tests/run.mjs",
+    "backup": "node scripts/backup.js",
+    "restore": "node scripts/restore.js",
+    "preflight": "node scripts/preflight.js",
+    "create-admin": "node scripts/create-admin.js",
+    "migrate:postgres": "node scripts/migrate-sqlite-to-postgres.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

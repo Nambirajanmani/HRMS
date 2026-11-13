@@ -220,9 +220,9 @@ router.get('/', authenticate, authorize('ADMIN', 'HR', 'MANAGER', 'EMPLOYEE'), a
     
     if (search) {
       filters.OR = [
-        { title: { contains: search, mode: 'insensitive' } },
-        { description: { contains: search, mode: 'insensitive' } },
-        { notes: { contains: search, mode: 'insensitive' } },
+        { title: { contains: search } },
+        { description: { contains: search } },
+        { notes: { contains: search } },
       ];
     }
 

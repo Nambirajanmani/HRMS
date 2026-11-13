@@ -1,743 +1,211 @@
-// src/routes/attendanceRoutes.js - Updated version based on employeeRoutes pattern
+// src/routes/attendanceRoutes.js
+//   GET  /api/attendance/daily?date=YYYY-MM-DD&departmentId&search&status
+//   GET  /api/attendance/monthly?month=YYYY-MM&departmentId&search
+//   GET  /api/attendance/employee/:id?month=YYYY-MM    (own record allowed with attendance.view.own)
+//   PUT  /api/attendance/correct   { employeeId, date, status, checkIn?, checkOut?, reason }
+//   POST /api/attendance/revert    { employeeId, date, reason }  remove a correction, back to check-ins
+//   POST /api/attendance/resync    recalculate stored days from check-ins (after changing rules)
+//   GET  /api/attendance/export?month=YYYY-MM&departmentId&type=summary|daily
 import express from 'express';
 import { z } from 'zod';
-import { authenticate, authorize, authorizeEmployee } from '../middleware/auth.js';
-import { validate } from '../middleware/validation.js';
-import { createAuditLog } from '../middleware/auditMiddleware.js';
-import { ValidationError, AppError } from '../utils/errors.js';
 import prisma from '../config/prisma.js';
-import logger from '../utils/logger.js';
+import { authenticate, requirePermission } from '../middleware/auth.js';
+import { createAuditLog } from '../middleware/auditMiddleware.js';
+import { can } from '../config/permissions.js';
+import { AuthorizationError, NotFoundError, ValidationError } from '../utils/errors.js';
+import {
+  dailyView, monthlyView, employeeMonthView, syncDay, resyncAll, loadRules, todayLocal,
+  zonedToUtc, dayKey, STORED_STATUSES, WORKING,
+} from '../services/attendanceEngine.js';
 
 const router = express.Router();
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+const YM = /^\d{4}-(0[1-9]|1[0-2])$/;
+const VIEW_STATUSES = ['PRESENT', 'LATE', 'HALF_DAY', 'WORK_FROM_HOME', 'ABSENT', 'ON_LEAVE', 'HOLIDAY', 'WEEKLY_OFF', 'NOT_CHECKED_IN'];
 
-// Helper function to safely convert string to number
-const safeParseInt = (value, defaultValue, min = 1, max = 1000) => {
-  if (!value || value === '') return defaultValue;
-  const parsed = parseInt(value, 10);
-  if (isNaN(parsed)) return defaultValue;
-  return Math.max(min, Math.min(max, parsed));
+const wrap = (fn) => async (req, res, next) => { try { await fn(req, res); } catch (e) { next(e); } };
+
+const filtersFrom = (q) => {
+  const f = {};
+  if (q.departmentId) {
+    if (!UUID.test(q.departmentId)) throw new ValidationError('Invalid departmentId', null, 'INVALID_FILTER');
+    f.departmentId = q.departmentId;
+  }
+  if (q.search?.trim()) f.search = q.search.trim();
+  if (q.status) {
+    if (!VIEW_STATUSES.includes(q.status)) throw new ValidationError('Invalid status', null, 'INVALID_FILTER');
+    f.status = q.status;
+  }
+  return f;
 };
 
-// Helper function to validate UUID
-const isValidUUID = (uuid) => {
-  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  return typeof uuid === 'string' && uuid.trim() !== '' && uuidRegex.test(uuid);
+const validDate = (s) => YMD.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().startsWith(s);
+
+// Corrections are refused for months whose payroll has been approved and locked (Phase 8)
+const assertMonthOpen = async (ymd) => {
+  const [y, m] = ymd.split('-').map(Number);
+  const run = await prisma.payrollRun.findUnique({ where: { month_year: { month: m, year: y } }, select: { lockedAt: true } });
+  if (run?.lockedAt) {
+    throw new ValidationError(`Payroll for ${ymd.slice(0, 7)} is locked. Reopen the payroll month before changing attendance.`, null, 'MONTH_LOCKED');
+  }
 };
 
-// Helper function to check if string is empty or just whitespace
-const isEmpty = (str) => {
-  return !str || typeof str !== 'string' || str.trim() === '';
-};
+router.get('/daily', authenticate, requirePermission('attendance.view'), wrap(async (req, res) => {
+  const rules = await loadRules();
+  const date = req.query.date || todayLocal(rules);
+  if (!validDate(date)) throw new ValidationError('date must be YYYY-MM-DD', null, 'INVALID_DATE');
+  res.json({ status: 'success', data: await dailyView(date, filtersFrom(req.query)) });
+}));
 
-// Helper function to validate ISO date string
-const isValidISODate = (dateString) => {
-  if (!dateString || typeof dateString !== 'string') return false;
-  const date = new Date(dateString);
-  return !isNaN(date.getTime()) && dateString.includes('T');
-};
+router.get('/monthly', authenticate, requirePermission('attendance.view'), wrap(async (req, res) => {
+  const rules = await loadRules();
+  const month = req.query.month || todayLocal(rules).slice(0, 7);
+  if (!YM.test(month)) throw new ValidationError('month must be YYYY-MM', null, 'INVALID_MONTH');
+  res.json({ status: 'success', data: await monthlyView(month, filtersFrom(req.query)) });
+}));
 
-// Helper function to validate date-only string (YYYY-MM-DD)
-const isValidDate = (dateString) => {
-  if (!dateString || typeof dateString !== 'string') return false;
-  const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-  if (!dateRegex.test(dateString)) return false;
-  const date = new Date(dateString + 'T00:00:00.000Z');
-  return !isNaN(date.getTime());
-};
+router.get('/employee/:id', authenticate, requirePermission('attendance.view', 'attendance.view.own'), wrap(async (req, res) => {
+  if (!can(req.user.role, 'attendance.view') && req.user.employee?.id !== req.params.id) {
+    throw new AuthorizationError('You can only view your own attendance', null, 'ACCESS_DENIED');
+  }
+  const rules = await loadRules();
+  const month = req.query.month || todayLocal(rules).slice(0, 7);
+  if (!YM.test(month)) throw new ValidationError('month must be YYYY-MM', null, 'INVALID_MONTH');
+  const data = await employeeMonthView(req.params.id, month);
+  if (!data) throw new NotFoundError('Employee not found');
+  res.json({ status: 'success', data });
+}));
 
-// Utility to calculate hours worked
-const calculateHours = (checkIn, checkOut) => {
-  if (!checkIn || !checkOut) return 0;
-  const inTime = new Date(checkIn);
-  const outTime = new Date(checkOut);
-  if (outTime < inTime) outTime.setDate(outTime.getDate() + 1); // Handle overnight shifts
-  return Math.max(0, (outTime - inTime) / (1000 * 60 * 60));
-};
-
-// Simplified validation schema for listing - handle parameters manually
-const listSchema = z.object({
-  query: z.object({
-    page: z.union([z.string(), z.undefined()]).optional(),
-    limit: z.union([z.string(), z.undefined()]).optional(),
-    employeeId: z.union([z.string(), z.undefined()]).optional(),
-    date: z.union([z.string(), z.undefined()]).optional(),
-    status: z.union([z.string(), z.undefined()]).optional(),
-    startDate: z.union([z.string(), z.undefined()]).optional(),
-    endDate: z.union([z.string(), z.undefined()]).optional(),
-  }),
+const hhmm = z.preprocess((v) => (v === '' ? undefined : v), z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM').optional());
+const correctionSchema = z.object({
+  employeeId: z.string().uuid('Choose an employee'),
+  date: z.string().refine(validDate, 'Date must be YYYY-MM-DD'),
+  status: z.enum(STORED_STATUSES, { errorMap: () => ({ message: 'Choose a status' }) }),
+  checkIn: hhmm,
+  checkOut: hhmm,
+  reason: z.string({ required_error: 'A reason is required' }).trim().min(3, 'A reason is required').max(300),
 });
 
-// Validation schemas for other operations
-const attendanceSchema = z.object({
-  body: z.object({
-    employeeId: z.string().uuid('Invalid employee ID'),
-    date: z.string().refine(isValidDate, 'Invalid date format. Use YYYY-MM-DD'),
-    status: z.enum(['PRESENT', 'ABSENT', 'LATE', 'HALF_DAY', 'WORK_FROM_HOME']),
-    checkIn: z.string().refine(isValidISODate, 'Invalid checkIn format. Use ISO 8601 datetime').optional(),
-    checkOut: z.string().refine(isValidISODate, 'Invalid checkOut format. Use ISO 8601 datetime').optional(),
-    notes: z.string().max(500, 'Notes must be less than 500 characters').optional(),
-  }),
-});
+router.put('/correct', authenticate, requirePermission('attendance.manage'), wrap(async (req, res) => {
+  const parsed = correctionSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    const errors = parsed.error.errors.map((e) => ({ field: e.path.join('.'), message: e.message }));
+    throw new ValidationError(errors[0].message, errors, 'VALIDATION_FAILED');
+  }
+  const input = parsed.data;
+  const rules = await loadRules();
+  if (input.date > todayLocal(rules)) throw new ValidationError('Attendance cannot be set for a future date', null, 'FUTURE_DATE');
+  await assertMonthOpen(input.date);
 
-const updateAttendanceSchema = z.object({
-  body: z.object({
-    employeeId: z.string().uuid('Invalid employee ID').optional(),
-    date: z.string().refine(isValidDate, 'Invalid date format. Use YYYY-MM-DD').optional(),
-    status: z.enum(['PRESENT', 'ABSENT', 'LATE', 'HALF_DAY', 'WORK_FROM_HOME']).optional(),
-    checkIn: z.string().refine(isValidISODate, 'Invalid checkIn format. Use ISO 8601 datetime').nullable().optional(),
-    checkOut: z.string().refine(isValidISODate, 'Invalid checkOut format. Use ISO 8601 datetime').nullable().optional(),
-    notes: z.string().max(500, 'Notes must be less than 500 characters').nullable().optional(),
-  }),
-});
+  const employee = await prisma.employee.findUnique({
+    where: { id: input.employeeId }, select: { id: true, employeeId: true, hireDate: true, terminationDate: true, employmentStatus: true },
+  });
+  if (!employee) throw new NotFoundError('Employee not found');
+  const day = dayKey(input.date);
+  if (day < dayKey(employee.hireDate.toISOString().slice(0, 10)) || (employee.terminationDate && day > employee.terminationDate)) {
+    throw new ValidationError('The employee was not employed on that date', null, 'NOT_EMPLOYED');
+  }
 
-const idSchema = z.object({
-  params: z.object({
-    id: z.string().uuid('Invalid attendance ID'),
-  }),
-});
+  if (['ABSENT'].includes(input.status) && (input.checkIn || input.checkOut)) {
+    throw new ValidationError('Leave check-in and check-out empty for an absent day', null, 'TIMES_FOR_ABSENT');
+  }
+  if (input.checkOut && !input.checkIn) throw new ValidationError('Enter a check-in time with the check-out time', null, 'CHECKOUT_WITHOUT_CHECKIN');
+  const checkIn = input.checkIn ? zonedToUtc(input.date, input.checkIn, rules.timeZone) : null;
+  const checkOut = input.checkOut ? zonedToUtc(input.date, input.checkOut, rules.timeZone) : null;
+  if (checkIn && checkOut && checkOut <= checkIn) throw new ValidationError('Check-out must be after check-in', null, 'INVALID_TIMES');
+  const hoursWorked = checkIn && checkOut ? Math.round(((checkOut - checkIn) / 3600000) * 100) / 100 : null;
 
-/**
- * GET /api/attendance - Get all attendance records with pagination
- * 
- * Returns a paginated list of attendance records with optional filtering.
- * Accessible to ADMIN, HR, and MANAGER roles.
- * Managers can only see their own subordinates' records and their own.
- * Employees can only see their own records.
- */
-router.get(
-  '/',
-  authenticate,
-  authorize('ADMIN', 'HR', 'MANAGER', 'EMPLOYEE'),
-  // Remove validation middleware and handle manually
-  async (req, res, next) => {
-    try {
-      // Manual parameter processing with proper error handling
-      const rawQuery = req.query || {};
-      
-      // Process pagination parameters
-      const page = safeParseInt(rawQuery.page, 1, 1, 1000);
-      const limit = safeParseInt(rawQuery.limit, 10, 1, 100);
-      
-      // Process employeeId with UUID validation
-      let employeeId = null;
-      if (!isEmpty(rawQuery.employeeId)) {
-        const empId = rawQuery.employeeId.trim();
-        if (!isValidUUID(empId)) {
-          return res.status(400).json({
-            status: 'error',
-            message: 'Invalid employee ID format',
-            code: 'INVALID_EMPLOYEE_ID'
-          });
-        }
-        employeeId = empId;
-      }
-      
-      // Process status with validation
-      const validStatuses = ['PRESENT', 'ABSENT', 'LATE', 'HALF_DAY', 'WORK_FROM_HOME'];
-      let status = null;
-      if (!isEmpty(rawQuery.status)) {
-        const statusParam = rawQuery.status.trim().toUpperCase();
-        if (!validStatuses.includes(statusParam)) {
-          return res.status(400).json({
-            status: 'error',
-            message: 'Invalid attendance status',
-            code: 'INVALID_STATUS',
-            validValues: validStatuses
-          });
-        }
-        status = statusParam;
-      }
-      
-      // Process date parameters
-      let dateFilter = null;
-      if (!isEmpty(rawQuery.date)) {
-        const dateParam = rawQuery.date.trim();
-        if (!isValidDate(dateParam)) {
-          return res.status(400).json({
-            status: 'error',
-            message: 'Invalid date format. Use YYYY-MM-DD',
-            code: 'INVALID_DATE_FORMAT'
-          });
-        }
-        const targetDate = new Date(dateParam + 'T00:00:00.000Z');
-        const startOfDay = new Date(targetDate);
-        const endOfDay = new Date(targetDate);
-        endOfDay.setUTCHours(23, 59, 59, 999);
-        dateFilter = { gte: startOfDay, lte: endOfDay };
-      } else {
-        // Process date range
-        let startDate = null;
-        let endDate = null;
-        
-        if (!isEmpty(rawQuery.startDate)) {
-          const startParam = rawQuery.startDate.trim();
-          if (!isValidDate(startParam)) {
-            return res.status(400).json({
-              status: 'error',
-              message: 'Invalid startDate format. Use YYYY-MM-DD',
-              code: 'INVALID_START_DATE_FORMAT'
-            });
-          }
-          startDate = new Date(startParam + 'T00:00:00.000Z');
-        }
-        
-        if (!isEmpty(rawQuery.endDate)) {
-          const endParam = rawQuery.endDate.trim();
-          if (!isValidDate(endParam)) {
-            return res.status(400).json({
-              status: 'error',
-              message: 'Invalid endDate format. Use YYYY-MM-DD',
-              code: 'INVALID_END_DATE_FORMAT'
-            });
-          }
-          endDate = new Date(endParam + 'T23:59:59.999Z');
-        }
-        
-        if (startDate || endDate) {
-          dateFilter = {};
-          if (startDate) dateFilter.gte = startDate;
-          if (endDate) dateFilter.lte = endDate;
-          
-          // Validate date range
-          if (startDate && endDate && startDate > endDate) {
-            return res.status(400).json({
-              status: 'error',
-              message: 'Start date cannot be after end date',
-              code: 'INVALID_DATE_RANGE'
-            });
-          }
-        }
-      }
+  const existing = await prisma.attendance.findUnique({ where: { employeeId_date: { employeeId: employee.id, date: day } } });
+  const data = {
+    status: input.status, checkIn, checkOut, hoursWorked, notes: null,
+    source: 'MANUAL', correctionReason: input.reason, correctedById: req.user.id, correctedAt: new Date(),
+  };
+  const record = await prisma.attendance.upsert({
+    where: { employeeId_date: { employeeId: employee.id, date: day } },
+    update: data,
+    create: { employeeId: employee.id, date: day, ...data },
+  });
+  await createAuditLog(req.user.id, existing ? 'UPDATE' : 'CREATE', 'attendance', record.id,
+    existing && { date: input.date, status: existing.status, checkIn: existing.checkIn, checkOut: existing.checkOut, source: existing.source },
+    { employee: employee.employeeId, date: input.date, status: input.status, checkIn: input.checkIn, checkOut: input.checkOut, reason: input.reason }, req);
+  res.json({ status: 'success', message: 'Attendance corrected', data: { record } });
+}));
 
-      // Build filters object - only include non-null values
-      const filters = {};
-      
-      if (employeeId) {
-        filters.employeeId = employeeId;
-      }
-      
-      if (status) {
-        filters.status = status;
-      }
-      
-      if (dateFilter) {
-        filters.date = dateFilter;
-      }
+router.post('/revert', authenticate, requirePermission('attendance.manage'), wrap(async (req, res) => {
+  const { employeeId, date, reason } = req.body || {};
+  if (!UUID.test(employeeId || '') || !validDate(date || '')) throw new ValidationError('employeeId and date are required', null, 'VALIDATION_FAILED');
+  if (!reason || String(reason).trim().length < 3) throw new ValidationError('A reason is required', null, 'VALIDATION_FAILED');
+  await assertMonthOpen(date);
+  const existing = await prisma.attendance.findUnique({ where: { employeeId_date: { employeeId, date: dayKey(date) } } });
+  if (!existing || existing.source !== 'MANUAL') throw new ValidationError('There is no correction on that day', null, 'NO_CORRECTION');
 
-      // Role-based filtering
-      if (req.user && req.user.role) {
-        const userRole = req.user.role.toUpperCase();
-        
-        if (userRole === 'EMPLOYEE') {
-          // Employees can only see their own records
-          if (req.user.employee?.id) {
-            filters.employeeId = req.user.employee.id;
-          } else {
-            // If employee doesn't have an employee record, return empty results
-            return res.json({
-              status: 'success',
-              data: {
-                records: [],
-                pagination: { total: 0, page: 1, limit, pages: 0 }
-              },
-            });
-          }
-        } else if (userRole === 'MANAGER' && req.user.employee) {
-          // Managers can see their subordinates' records and their own
-          try {
-            const subordinates = await prisma.employee.findMany({
-              where: { managerId: req.user.employee.id },
-              select: { id: true },
-            });
-            const subordinateIds = subordinates.map(sub => sub.id);
-            subordinateIds.push(req.user.employee.id); // Include self
-            
-            // If employeeId filter is already set, make sure it's in the allowed list
-            if (filters.employeeId) {
-              if (!subordinateIds.includes(filters.employeeId)) {
-                return res.status(403).json({
-                  status: 'error',
-                  message: 'Access denied to this employee\'s records',
-                  code: 'ACCESS_DENIED'
-                });
-              }
-            } else {
-              filters.employeeId = { in: subordinateIds };
-            }
-          } catch (managerError) {
-            logger.error('Error fetching manager subordinates', { 
-              error: managerError.message,
-              userId: req.user.id,
-              managerId: req.user.employee?.id
-            });
-            // Continue without manager filtering in case of error
-          }
-        }
-      }
+  await prisma.attendance.delete({ where: { id: existing.id } });
+  const record = await syncDay(employeeId, date); // back to what the check-ins say (or nothing)
+  await createAuditLog(req.user.id, 'DELETE', 'attendance', existing.id,
+    { date, status: existing.status, source: 'MANUAL', correctionReason: existing.correctionReason },
+    { revertedTo: record?.status || 'no check-ins', reason: String(reason).trim() }, req);
+  res.json({ status: 'success', message: 'Correction removed', data: { record } });
+}));
 
-      // Execute database queries with error handling
-      let records = [];
-      let total = 0;
+router.post('/resync', authenticate, requirePermission('attendance.manage'), wrap(async (req, res) => {
+  const fromYmd = req.body?.from;
+  if (fromYmd && !validDate(fromYmd)) throw new ValidationError('from must be YYYY-MM-DD', null, 'INVALID_DATE');
+  const days = await resyncAll({ fromYmd });
+  await createAuditLog(req.user.id, 'UPDATE', 'attendance', null, null, { resync: true, from: fromYmd || 'all', days }, req);
+  res.json({ status: 'success', message: `Recalculated ${days} employee-day(s) from check-ins. Corrections were kept.`, data: { days } });
+}));
 
-      try {
-        [records, total] = await Promise.all([
-          prisma.attendance.findMany({
-            where: filters,
-            skip: (page - 1) * limit,
-            take: limit,
-            orderBy: { date: 'desc' },
-            include: {
-              employee: {
-                select: {
-                  id: true,
-                  employeeId: true,
-                  firstName: true,
-                  lastName: true,
-                  department: { 
-                    select: { id: true, name: true } 
-                  },
-                },
-              },
-            },
-          }),
-          prisma.attendance.count({ where: filters }),
-        ]);
-      } catch (dbError) {
-        logger.error('Database error in attendance query', {
-          error: dbError.message,
-          stack: dbError.stack,
-          filters,
-          userId: req.user?.id
-        });
-        throw new AppError('Database query failed', 500, null, 'DATABASE_ERROR');
-      }
+// ---- export ----
 
-      // Log audit trail
-      try {
-        if (req.user?.id) {
-          await createAuditLog(req.user.id, 'READ', 'attendance', null, null, null, req);
-        }
-      } catch (auditError) {
-        // Don't fail the request if audit logging fails
-        logger.warn('Audit log creation failed', { 
-          error: auditError.message,
-          userId: req.user?.id 
-        });
-      }
+const csvCell = (v) => {
+  if (v === null || v === undefined) return '';
+  let s = String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+const csv = (rows) => `﻿${rows.map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
 
-      res.json({
-        status: 'success',
-        data: {
-          records,
-          pagination: {
-            total,
-            page: Number(page),
-            limit: Number(limit),
-            pages: Math.ceil(total / limit)
-          }
-        },
-      });
-    } catch (error) {
-      logger.error('Error fetching attendance records', { 
-        error: error.message, 
-        stack: error.stack,
-        userId: req.user?.id,
-        query: req.query,
-        url: req.url
-      });
-      
-      // Return appropriate error response
-      if (error instanceof AppError) {
-        next(error);
-      } else {
-        next(new AppError('Failed to fetch attendance records', 500, null, 'SERVER_ERROR'));
+router.get('/export', authenticate, requirePermission('attendance.view'), wrap(async (req, res) => {
+  const rules = await loadRules();
+  const month = req.query.month || todayLocal(rules).slice(0, 7);
+  if (!YM.test(month)) throw new ValidationError('month must be YYYY-MM', null, 'INVALID_MONTH');
+  const filters = filtersFrom(req.query);
+  const fmtTime = (d) => (d ? new Intl.DateTimeFormat('en-GB', { timeZone: rules.timeZone, hour: '2-digit', minute: '2-digit' }).format(d) : '');
+  let body;
+
+  if (req.query.type === 'daily') {
+    // One row per employee per day
+    const view = await monthlyView(month, filters);
+    const lines = [['Employee ID', 'Name', 'Department', 'Date', 'Status', 'Check-in', 'Check-out', 'Hours', 'Source', 'Note']];
+    for (const r of view.rows) {
+      const cal = await employeeMonthView(r.employee.id, month);
+      for (const d of cal.days) {
+        if (['NOT_EMPLOYED', 'UPCOMING'].includes(d.status)) continue;
+        lines.push([r.employee.employeeId, `${r.employee.firstName} ${r.employee.lastName}`, r.employee.department?.name,
+          d.date, d.status, fmtTime(d.checkIn), fmtTime(d.checkOut), d.hoursWorked, d.source,
+          d.correctionReason || d.notes || d.leave || d.holiday]);
       }
     }
-  }
-);
-
-/**
- * GET /api/attendance/:id - Get single attendance record
- * 
- * Returns detailed information about a specific attendance record.
- * Accessible to ADMIN, HR, MANAGER, and the employee themselves.
- * Access control is enforced based on user role and employee relationship.
- */
-router.get(
-  '/:id',
-  authenticate,
-  authorize('ADMIN', 'HR', 'MANAGER', 'EMPLOYEE'),
-  validate(idSchema),
-  async (req, res, next) => {
-    try {
-      const { id } = req.validatedData.params;
-
-      const record = await prisma.attendance.findUnique({
-        where: { id },
-        include: {
-          employee: {
-            select: {
-              id: true,
-              employeeId: true,
-              firstName: true,
-              lastName: true,
-              email: true,
-              department: { 
-                select: { id: true, name: true } 
-              },
-              position: {
-                select: { id: true, title: true }
-              }
-            },
-          },
-        },
-      });
-
-      if (!record) {
-        throw new AppError('Attendance record not found', 404, null, 'NOT_FOUND');
-      }
-
-      // Role-based access control
-      if (req.user && req.user.role) {
-        const userRole = req.user.role.toUpperCase();
-        
-        if (userRole === 'EMPLOYEE') {
-          // Employees can only see their own records
-          if (req.user.employee?.id !== record.employeeId) {
-            throw new AppError('Access denied to this attendance record', 403, null, 'ACCESS_DENIED');
-          }
-        } else if (userRole === 'MANAGER' && req.user.employee) {
-          // Managers can see their subordinates' records and their own
-          if (req.user.employee.id !== record.employeeId) {
-            const subordinates = await prisma.employee.findMany({
-              where: { managerId: req.user.employee.id },
-              select: { id: true },
-            });
-            const subordinateIds = subordinates.map(sub => sub.id);
-            
-            if (!subordinateIds.includes(record.employeeId)) {
-              throw new AppError('Access denied to this attendance record', 403, null, 'ACCESS_DENIED');
-            }
-          }
-        }
-      }
-
-      await createAuditLog(req.user.id, 'READ', 'attendance', id, null, null, req);
-      res.json({ status: 'success', data: record });
-    } catch (error) {
-      logger.error('Error fetching attendance record', { 
-        error: error.message, 
-        id: req.params.id,
-        userId: req.user?.id 
-      });
-      next(error);
+    body = csv(lines);
+  } else {
+    const view = await monthlyView(month, filters);
+    const lines = [['Employee ID', 'Name', 'Department', 'Working days', 'Present', 'Late', 'Half day', 'Work from home',
+      'Absent', 'On leave', 'Holidays', 'Weekly off', 'Days attended', 'Hours', 'Attendance %', 'Corrections', 'Missing check-outs']];
+    for (const r of view.rows) {
+      const c = r.counts;
+      lines.push([r.employee.employeeId, `${r.employee.firstName} ${r.employee.lastName}`, r.employee.department?.name,
+        r.workingDays, c.PRESENT, c.LATE, c.HALF_DAY, c.WORK_FROM_HOME, c.ABSENT, c.ON_LEAVE, c.HOLIDAY, c.WEEKLY_OFF,
+        r.attendedDays, r.hoursWorked, r.attendancePercent, r.corrections, r.missingCheckOut]);
     }
+    body = csv(lines);
   }
-);
 
-/**
- * POST /api/attendance - Create a new attendance record
- * 
- * Creates a new attendance record with validation for:
- * - Valid employee ID and date
- * - No duplicate records for same employee and date
- * - Proper check-in/check-out time validation
- * 
- * Accessible only to ADMIN and HR roles.
- */
-router.post(
-  '/',
-  authenticate,
-  authorize('ADMIN', 'HR'),
-  validate(attendanceSchema),
-  async (req, res, next) => {
-    try {
-      const attendanceData = req.validatedData.body;
+  await createAuditLog(req.user.id, 'READ', 'attendance', null, null, { export: req.query.type || 'summary', month }, req);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}${req.query.type === 'daily' ? '-daily' : ''}.csv"`);
+  res.send(body);
+}));
 
-      // Validate employee exists and is active
-      const employee = await prisma.employee.findUnique({
-        where: { id: attendanceData.employeeId },
-        select: { 
-          id: true, 
-          employeeId: true, 
-          firstName: true, 
-          lastName: true,
-          employmentStatus: true 
-        }
-      });
-
-      if (!employee) {
-        throw new ValidationError('Employee not found', null, 'EMPLOYEE_NOT_FOUND');
-      }
-
-      if (employee.employmentStatus !== 'ACTIVE') {
-        throw new ValidationError('Employee is not active', null, 'EMPLOYEE_NOT_ACTIVE');
-      }
-
-      // Check for duplicate record
-      const targetDate = new Date(attendanceData.date + 'T00:00:00.000Z');
-      const existingRecord = await prisma.attendance.findFirst({
-        where: { 
-          employeeId: attendanceData.employeeId,
-          date: {
-            gte: targetDate,
-            lt: new Date(targetDate.getTime() + 24 * 60 * 60 * 1000)
-          }
-        },
-      });
-
-      if (existingRecord) {
-        throw new ValidationError('Attendance record already exists for this employee on this date', null, 'DUPLICATE_RECORD');
-      }
-
-      // Validate check-in/check-out times
-      if (attendanceData.checkIn && attendanceData.checkOut) {
-        const checkInTime = new Date(attendanceData.checkIn);
-        const checkOutTime = new Date(attendanceData.checkOut);
-        
-        if (checkOutTime <= checkInTime) {
-          throw new ValidationError('Check-out time must be after check-in time', null, 'INVALID_TIME_RANGE');
-        }
-      }
-
-      // Prepare attendance data
-      const createData = {
-        employeeId: attendanceData.employeeId,
-        date: targetDate,
-        status: attendanceData.status,
-        notes: attendanceData.notes?.trim() || null,
-        createdById: req.user.id,
-      };
-
-      if (attendanceData.checkIn) {
-        createData.checkIn = new Date(attendanceData.checkIn);
-      }
-
-      if (attendanceData.checkOut) {
-        createData.checkOut = new Date(attendanceData.checkOut);
-      }
-
-      // Calculate hours worked if both times are provided
-      if (attendanceData.checkIn && attendanceData.checkOut) {
-        createData.hoursWorked = calculateHours(attendanceData.checkIn, attendanceData.checkOut);
-      }
-
-      const newRecord = await prisma.attendance.create({
-        data: createData,
-        include: { 
-          employee: { 
-            select: { 
-              id: true, 
-              employeeId: true, 
-              firstName: true, 
-              lastName: true,
-              department: { select: { id: true, name: true } }
-            } 
-          } 
-        },
-      });
-
-      await createAuditLog(req.user.id, 'CREATE', 'attendance', newRecord.id, null, newRecord, req);
-      res.status(201).json({ status: 'success', data: newRecord });
-    } catch (error) {
-      logger.error('Error creating attendance record', { 
-        error: error.message,
-        userId: req.user?.id 
-      });
-      next(error);
-    }
-  }
-);
-
-/**
- * PUT /api/attendance/:id - Update attendance record
- * 
- * Updates an existing attendance record with validation for:
- * - Valid employee ID and date
- * - Proper check-in/check-out time validation
- * - No duplicate records if employee or date is changed
- * 
- * Accessible only to ADMIN and HR roles.
- */
-router.put(
-  '/:id',
-  authenticate,
-  authorize('ADMIN', 'HR'),
-  validate(idSchema.merge(updateAttendanceSchema)),
-  async (req, res, next) => {
-    try {
-      const { id } = req.validatedData.params;
-      const updateData = req.validatedData.body;
-
-      const existingRecord = await prisma.attendance.findUnique({
-        where: { id },
-      });
-
-      if (!existingRecord) {
-        throw new AppError('Attendance record not found', 404, null, 'NOT_FOUND');
-      }
-
-      // Validate employee if being updated
-      if (updateData.employeeId) {
-        const employee = await prisma.employee.findUnique({
-          where: { id: updateData.employeeId },
-          select: { 
-            id: true, 
-            employmentStatus: true 
-          }
-        });
-
-        if (!employee) {
-          throw new ValidationError('Employee not found', null, 'EMPLOYEE_NOT_FOUND');
-        }
-
-        if (employee.employmentStatus !== 'ACTIVE') {
-          throw new ValidationError('Employee is not active', null, 'EMPLOYEE_NOT_ACTIVE');
-        }
-      }
-
-      // Check for duplicate if employee or date is being changed
-      const newEmployeeId = updateData.employeeId || existingRecord.employeeId;
-      const newDate = updateData.date ? new Date(updateData.date + 'T00:00:00.000Z') : existingRecord.date;
-      
-      if (updateData.employeeId || updateData.date) {
-        const duplicateRecord = await prisma.attendance.findFirst({
-          where: { 
-            employeeId: newEmployeeId,
-            date: {
-              gte: newDate,
-              lt: new Date(newDate.getTime() + 24 * 60 * 60 * 1000)
-            },
-            NOT: { id }
-          },
-        });
-
-        if (duplicateRecord) {
-          throw new ValidationError('Attendance record already exists for this employee on this date', null, 'DUPLICATE_RECORD');
-        }
-      }
-
-      // Validate check-in/check-out times
-      const checkIn = updateData.checkIn !== undefined ? 
-        (updateData.checkIn ? new Date(updateData.checkIn) : null) : 
-        existingRecord.checkIn;
-      const checkOut = updateData.checkOut !== undefined ? 
-        (updateData.checkOut ? new Date(updateData.checkOut) : null) : 
-        existingRecord.checkOut;
-
-      if (checkIn && checkOut && checkOut <= checkIn) {
-        throw new ValidationError('Check-out time must be after check-in time', null, 'INVALID_TIME_RANGE');
-      }
-
-      // Prepare update data
-      const processedData = { ...updateData };
-      
-      if (updateData.date) {
-        processedData.date = newDate;
-      }
-      
-      if (updateData.checkIn !== undefined) {
-        processedData.checkIn = updateData.checkIn ? new Date(updateData.checkIn) : null;
-      }
-      
-      if (updateData.checkOut !== undefined) {
-        processedData.checkOut = updateData.checkOut ? new Date(updateData.checkOut) : null;
-      }
-
-      if (updateData.notes !== undefined) {
-        processedData.notes = updateData.notes?.trim() || null;
-      }
-
-      // Calculate hours worked if both times are available
-      if (checkIn && checkOut) {
-        processedData.hoursWorked = calculateHours(checkIn.toISOString(), checkOut.toISOString());
-      } else if (!checkIn || !checkOut) {
-        processedData.hoursWorked = 0;
-      }
-
-      const updatedRecord = await prisma.attendance.update({
-        where: { id },
-        data: {
-          ...processedData,
-          updatedById: req.user.id,
-        },
-        include: { 
-          employee: { 
-            select: { 
-              id: true, 
-              employeeId: true, 
-              firstName: true, 
-              lastName: true,
-              department: { select: { id: true, name: true } }
-            } 
-          } 
-        },
-      });
-
-      await createAuditLog(req.user.id, 'UPDATE', 'attendance', id, existingRecord, updatedRecord, req);
-      res.json({ status: 'success', data: updatedRecord });
-    } catch (error) {
-      logger.error('Error updating attendance record', { 
-        error: error.message, 
-        id: req.params.id,
-        userId: req.user?.id 
-      });
-      next(error);
-    }
-  }
-);
-
-/**
- * DELETE /api/attendance/:id - Delete attendance record
- * 
- * Permanently deletes an attendance record.
- * This is a hard delete operation.
- * 
- * Accessible only to ADMIN and HR roles.
- */
-router.delete(
-  '/:id',
-  authenticate,
-  authorize('ADMIN', 'HR'),
-  validate(idSchema),
-  async (req, res, next) => {
-    try {
-      const { id } = req.validatedData.params;
-      
-      const existingRecord = await prisma.attendance.findUnique({
-        where: { id },
-        include: {
-          employee: {
-            select: { 
-              id: true, 
-              employeeId: true, 
-              firstName: true, 
-              lastName: true 
-            }
-          }
-        }
-      });
-
-      if (!existingRecord) {
-        throw new AppError('Attendance record not found', 404, null, 'NOT_FOUND');
-      }
-
-      await prisma.attendance.delete({ where: { id } });
-
-      await createAuditLog(req.user.id, 'DELETE', 'attendance', id, existingRecord, null, req);
-      res.json({ 
-        status: 'success', 
-        message: 'Attendance record deleted successfully'
-      });
-    } catch (error) {
-      logger.error('Error deleting attendance record', { 
-        error: error.message, 
-        id: req.params.id,
-        userId: req.user?.id 
-      });
-      next(error);
-    }
-  }
-);
-
+export { WORKING };
 export default router;

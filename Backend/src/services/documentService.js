@@ -57,9 +57,9 @@ export const getDocuments = async ({ userRole, userId, page = 1, limit = 10, emp
   
   if (search) {
     where.OR = [
-      { title: { contains: search, mode: 'insensitive' } },
-      { fileName: { contains: search, mode: 'insensitive' } },
-      { description: { contains: search, mode: 'insensitive' } }
+      { title: { contains: search } },
+      { fileName: { contains: search } },
+      { description: { contains: search } }
     ];
   }
 

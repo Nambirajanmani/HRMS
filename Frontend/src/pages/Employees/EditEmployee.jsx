@@ -185,10 +185,12 @@ const EditEmployee = () => {
       label: key.replace('_', ' ')
     })), []);
 
+  // Inactive / Exited are changed through the actions on the employee's profile, not here
   const employmentStatusOptions = useMemo(() =>
     Object.entries(EMPLOYMENT_STATUS).map(([key, value]) => ({
       value,
-      label: key.replace('_', ' ')
+      label: key.replace('_', ' '),
+      disabled: ['INACTIVE', 'TERMINATED'].includes(value)
     })), []);
 
   const genderOptions = useMemo(() =>
@@ -413,13 +415,8 @@ const EditEmployee = () => {
                 name="employeeId"
                 control={control}
                 label="Employee ID"
-                placeholder="EMP001"
-                required
-                rules={{
-                  required: 'Employee ID is required',
-                  minLength: { value: 1, message: 'Employee ID is required' },
-                  maxLength: { value: 50, message: 'Employee ID too long' }
-                }}
+                disabled
+                helperText="Generated automatically and cannot be changed"
               />
               <FormField
                 name="email"

@@ -1,366 +1,301 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from 'react-query'
-import { 
-  ClockIcon, 
-  CalendarIcon, 
-  PlayIcon, 
-  StopIcon,
-  MagnifyingGlassIcon 
-} from '@heroicons/react/24/outline'
-import { attendanceAPI } from '../../services/api'
-import Table from '../../components/UI/Table'
+import toast from 'react-hot-toast'
+import { ChevronLeftIcon, ChevronRightIcon, ArrowDownTrayIcon, MagnifyingGlassIcon, ArrowPathIcon } from '@heroicons/react/24/outline'
+import { attendanceAPI, departmentAPI, saveBlob } from '../../services/api'
+import { useAuth } from '../../contexts/AuthContext'
+import { useDebounce } from '../../hooks/useDebounce'
 import Badge from '../../components/UI/Badge'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
-import { useAuth } from '../../contexts/AuthContext'
-import { format, isToday } from 'date-fns'
-import toast from 'react-hot-toast'
+import ConfirmDialog from '../../components/UI/ConfirmDialog'
+import { STATUS_META, timeOf, CorrectionModal } from './attendanceUi'
+import EmployeeMonthModal from './EmployeeMonthModal'
+
+const todayYmd = () => new Date().toLocaleDateString('en-CA')
+const shiftDay = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10)
+const shiftMonth = (ym, n) => {
+  const [y, m] = ym.split('-').map(Number)
+  const d = new Date(Date.UTC(y, m - 1 + n, 1))
+  return d.toISOString().slice(0, 7)
+}
+const longDate = (ymd) => new Date(`${ymd}T00:00:00Z`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+const monthName = (ym) => new Date(`${ym}-01T00:00:00Z`).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
+
+const SUMMARY = [
+  ['PRESENT', 'Present'], ['LATE', 'Late'], ['HALF_DAY', 'Half day'], ['WORK_FROM_HOME', 'WFH'],
+  ['ON_LEAVE', 'On leave'], ['ABSENT', 'Absent'], ['NOT_CHECKED_IN', 'Not in yet']
+]
+const inputClass = 'px-3 py-2 border border-gray-300 rounded-md text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500'
 
 const Attendance = () => {
-  const [search, setSearch] = useState('')
-  const [dateFilter, setDateFilter] = useState('')
-  const [page, setPage] = useState(1)
-  const [currentTime, setCurrentTime] = useState(new Date())
-  const { user, hasPermission } = useAuth()
+  const { can } = useAuth()
+  const canCorrect = can('attendance.manage')
   const queryClient = useQueryClient()
 
-  // Update current time every second
-  useState(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000)
-    return () => clearInterval(timer)
-  }, [])
+  const [tab, setTab] = useState('daily')
+  const [date, setDate] = useState(todayYmd())
+  const [month, setMonth] = useState(todayYmd().slice(0, 7))
+  const [departmentId, setDepartmentId] = useState('')
+  const [status, setStatus] = useState('')
+  const [search, setSearch] = useState('')
+  const debouncedSearch = useDebounce(search, 300)
 
-  const { data, isLoading } = useQuery(
-    ['attendance', page, search, dateFilter],
-    () => attendanceAPI.getAll({
-      page,
-      limit: 10,
-      search,
-      date: dateFilter,
-      employeeId: user?.role === 'EMPLOYEE' ? user.employee?.id : undefined
-    }),
-    {
-      keepPreviousData: true,
-      refetchInterval: 30000 // Refetch every 30 seconds
+  const [correcting, setCorrecting] = useState(null)
+  const [calendarFor, setCalendarFor] = useState(null)
+  const [confirmResync, setConfirmResync] = useState(false)
+  const [exporting, setExporting] = useState(null)
+
+  const { data: deptRes } = useQuery(['departments', 'attendance-filter'], () => departmentAPI.getAll({ limit: 100 }), { staleTime: 5 * 60 * 1000 })
+  const departments = deptRes?.data?.departments || []
+
+  const common = { departmentId, search: debouncedSearch.trim() }
+  const { data: dailyRes, isLoading: dailyLoading } = useQuery(['attendance', 'daily', date, common, status],
+    () => attendanceAPI.getDaily({ date, ...common, status }), { enabled: tab === 'daily', keepPreviousData: true, refetchInterval: date === todayYmd() ? 60000 : false })
+  const { data: monthlyRes, isLoading: monthlyLoading } = useQuery(['attendance', 'monthly', month, common],
+    () => attendanceAPI.getMonthly({ month, ...common }), { enabled: tab === 'monthly', keepPreviousData: true })
+
+  const daily = dailyRes?.data
+  const monthly = monthlyRes?.data
+  const timeZone = daily?.rules?.timeZone || monthly?.timeZone
+
+  const resync = useMutation(() => attendanceAPI.resync(), {
+    onSuccess: (res) => { toast.success(res?.message || 'Recalculated'); setConfirmResync(false); queryClient.invalidateQueries('attendance') },
+    onError: (e) => toast.error(e?.message || 'Could not recalculate')
+  })
+
+  const doExport = async (type) => {
+    setExporting(type)
+    try {
+      const blob = await attendanceAPI.exportCsv({ month, type, ...common })
+      saveBlob(blob, `attendance-${month}${type === 'daily' ? '-daily' : ''}.csv`)
+    } catch (e) {
+      toast.error(e?.message || 'Export failed')
+    } finally {
+      setExporting(null)
     }
-  )
-
-  const clockInMutation = useMutation(
-    (data) => attendanceAPI.create(data),
-    {
-      onSuccess: () => {
-        queryClient.invalidateQueries('attendance')
-        toast.success('Clocked in successfully!')
-      },
-      onError: (error) => {
-        toast.error(error.response?.data?.message || 'Failed to clock in')
-      }
-    }
-  )
-
-  const clockOutMutation = useMutation(
-    ({ id, data }) => attendanceAPI.update(id, data),
-    {
-      onSuccess: () => {
-        queryClient.invalidateQueries('attendance')
-        toast.success('Clocked out successfully!')
-      },
-      onError: (error) => {
-        toast.error(error.response?.data?.message || 'Failed to clock out')
-      }
-    }
-  )
-
-  const records = data?.data?.records || []
-  const pagination = data?.data?.pagination
-
-  // Find today's attendance record for current user
-  const todayRecord = records.find(record => 
-    record.employee.id === user?.employee?.id && 
-    isToday(new Date(record.date))
-  )
-
-  const handleClockIn = () => {
-    if (!user?.employee?.id) {
-      toast.error('Employee profile not found')
-      return
-    }
-
-    clockInMutation.mutate({
-      employeeId: user.employee.id,
-      date: new Date().toISOString(),
-      checkIn: new Date().toISOString(),
-      status: 'PRESENT'
-    })
-  }
-
-  const handleClockOut = () => {
-    if (!todayRecord) {
-      toast.error('No clock-in record found for today')
-      return
-    }
-
-    clockOutMutation.mutate({
-      id: todayRecord.id,
-      data: {
-        checkOut: new Date().toISOString(),
-        status: 'PRESENT'
-      }
-    })
-  }
-
-  const getStatusBadge = (status) => {
-    const variants = {
-      PRESENT: 'success',
-      ABSENT: 'error',
-      LATE: 'warning',
-      HALF_DAY: 'info',
-      WORK_FROM_HOME: 'primary'
-    }
-    return <Badge variant={variants[status] || 'default'}>{status.replace('_', ' ')}</Badge>
-  }
-
-  const canClockIn = user?.role === 'EMPLOYEE' && (!todayRecord || !todayRecord.checkIn)
-  const canClockOut = user?.role === 'EMPLOYEE' && todayRecord?.checkIn && !todayRecord.checkOut
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <LoadingSpinner size="lg" />
-      </div>
-    )
   }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-gray-900">Attendance</h1>
-        <p className="mt-1 text-sm text-gray-500">
-          Track and manage attendance records
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">Attendance</h1>
+          <p className="mt-1 text-sm text-gray-600">
+            Calculated from check-ins using the rules in Settings. Corrections need a reason and are recorded in the audit log.
+          </p>
+        </div>
+        {canCorrect && (
+          <button type="button" onClick={() => setConfirmResync(true)}
+            className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">
+            <ArrowPathIcon className="h-4 w-4 mr-1" /> Recalculate
+          </button>
+        )}
       </div>
 
-      {/* Clock In/Out Section for Employees */}
-      {user?.role === 'EMPLOYEE' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <div className="card">
-            <div className="card-header">
-              <h3 className="text-lg font-medium text-gray-900">Current Time</h3>
-            </div>
-            <div className="card-content">
-              <div className="text-center">
-                <div className="text-4xl font-bold text-gray-900 mb-2">
-                  {format(currentTime, 'HH:mm:ss')}
-                </div>
-                <div className="text-lg text-gray-500">
-                  {format(currentTime, 'EEEE, MMMM dd, yyyy')}
-                </div>
-              </div>
-            </div>
-          </div>
+      <div className="border-b border-gray-200">
+        <nav className="flex gap-6" aria-label="Attendance views">
+          {[['daily', 'Daily'], ['monthly', 'Monthly report']].map(([k, v]) => (
+            <button key={k} type="button" onClick={() => setTab(k)}
+              className={`py-2 text-sm border-b-2 -mb-px ${tab === k ? 'border-indigo-600 text-indigo-700 font-medium' : 'border-transparent text-gray-600 hover:text-gray-900'}`}>
+              {v}
+            </button>
+          ))}
+        </nav>
+      </div>
 
-          <div className="card">
-            <div className="card-header">
-              <h3 className="text-lg font-medium text-gray-900">Today's Status</h3>
-            </div>
-            <div className="card-content">
-              <div className="space-y-4">
-                {todayRecord ? (
-                  <div className="space-y-3">
-                    <div className="flex justify-between items-center">
-                      <span className="text-sm text-gray-500">Clock In:</span>
-                      <span className="text-sm font-medium text-gray-900">
-                        {todayRecord.checkIn ? format(new Date(todayRecord.checkIn), 'HH:mm') : 'N/A'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                      <span className="text-sm text-gray-500">Clock Out:</span>
-                      <span className="text-sm font-medium text-gray-900">
-                        {todayRecord.checkOut ? format(new Date(todayRecord.checkOut), 'HH:mm') : 'N/A'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                      <span className="text-sm text-gray-500">Status:</span>
-                      {getStatusBadge(todayRecord.status)}
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-sm text-gray-500">No attendance record for today</p>
-                )}
-
-                <div className="flex space-x-3">
-                  <button
-                    onClick={handleClockIn}
-                    disabled={!canClockIn || clockInMutation.isLoading}
-                    className="btn-primary flex-1 flex items-center justify-center disabled:opacity-50"
-                  >
-                    {clockInMutation.isLoading ? (
-                      <LoadingSpinner size="sm" className="mr-2" />
-                    ) : (
-                      <PlayIcon className="h-5 w-5 mr-2" />
-                    )}
-                    Clock In
-                  </button>
-                  <button
-                    onClick={handleClockOut}
-                    disabled={!canClockOut || clockOutMutation.isLoading}
-                    className="btn-secondary flex-1 flex items-center justify-center disabled:opacity-50"
-                  >
-                    {clockOutMutation.isLoading ? (
-                      <LoadingSpinner size="sm" className="mr-2" />
-                    ) : (
-                      <StopIcon className="h-5 w-5 mr-2" />
-                    )}
-                    Clock Out
-                  </button>
-                </div>
-              </div>
-            </div>
+      {/* Filters */}
+      <div className="flex flex-col lg:flex-row gap-3 lg:items-center">
+        {tab === 'daily' ? (
+          <div className="flex items-center gap-1">
+            <button type="button" onClick={() => setDate(shiftDay(date, -1))} className="p-2 rounded-md hover:bg-gray-100" aria-label="Previous day"><ChevronLeftIcon className="h-5 w-5" /></button>
+            <input type="date" value={date} max={todayYmd()} onChange={(e) => e.target.value && setDate(e.target.value)} className={inputClass} aria-label="Date" />
+            <button type="button" onClick={() => setDate(shiftDay(date, 1))} disabled={date >= todayYmd()} className="p-2 rounded-md hover:bg-gray-100 disabled:opacity-30" aria-label="Next day"><ChevronRightIcon className="h-5 w-5" /></button>
+            {date !== todayYmd() && <button type="button" onClick={() => setDate(todayYmd())} className="ml-1 text-sm text-indigo-600 hover:text-indigo-800">Today</button>}
           </div>
+        ) : (
+          <div className="flex items-center gap-1">
+            <button type="button" onClick={() => setMonth(shiftMonth(month, -1))} className="p-2 rounded-md hover:bg-gray-100" aria-label="Previous month"><ChevronLeftIcon className="h-5 w-5" /></button>
+            <input type="month" value={month} max={todayYmd().slice(0, 7)} onChange={(e) => e.target.value && setMonth(e.target.value)} className={inputClass} aria-label="Month" />
+            <button type="button" onClick={() => setMonth(shiftMonth(month, 1))} disabled={month >= todayYmd().slice(0, 7)} className="p-2 rounded-md hover:bg-gray-100 disabled:opacity-30" aria-label="Next month"><ChevronRightIcon className="h-5 w-5" /></button>
+          </div>
+        )}
+        <select value={departmentId} onChange={(e) => setDepartmentId(e.target.value)} className={inputClass} aria-label="Department">
+          <option value="">All departments</option>
+          {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+        {tab === 'daily' && (
+          <select value={status} onChange={(e) => setStatus(e.target.value)} className={inputClass} aria-label="Status">
+            <option value="">All statuses</option>
+            {[...SUMMARY.map(([k]) => k), 'HOLIDAY', 'WEEKLY_OFF'].map((k) => <option key={k} value={k}>{STATUS_META[k].label}</option>)}
+          </select>
+        )}
+        <div className="relative flex-1">
+          <MagnifyingGlassIcon className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
+          <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search employee" aria-label="Search employee" className={`${inputClass} w-full pl-9`} />
         </div>
-      )}
-
-      {/* Search and Filters */}
-      <div className="card">
-        <div className="card-content">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div className="relative">
-              <MagnifyingGlassIcon className="absolute left-3 top-1/2 transform -translate-y-1/2 h-5 w-5 text-gray-400" />
-              <input
-                type="text"
-                placeholder="Search employees..."
-                className="input pl-10"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </div>
-            <div className="relative">
-              <CalendarIcon className="absolute left-3 top-1/2 transform -translate-y-1/2 h-5 w-5 text-gray-400" />
-              <input
-                type="date"
-                className="input pl-10"
-                value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value)}
-              />
-            </div>
-            <button
-              onClick={() => {
-                setSearch('')
-                setDateFilter('')
-              }}
-              className="btn-outline"
-            >
-              Clear Filters
+        {tab === 'monthly' && (
+          <div className="flex gap-2">
+            <button type="button" onClick={() => doExport('summary')} disabled={!!exporting} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+              <ArrowDownTrayIcon className="h-4 w-4 mr-1" /> {exporting === 'summary' ? 'Exporting…' : 'Summary CSV'}
+            </button>
+            <button type="button" onClick={() => doExport('daily')} disabled={!!exporting} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+              <ArrowDownTrayIcon className="h-4 w-4 mr-1" /> {exporting === 'daily' ? 'Exporting…' : 'Day-by-day CSV'}
             </button>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Attendance Records Table */}
-      <div className="card">
-        <div className="card-content p-0">
-          <Table>
-            <Table.Header>
-              <Table.Row>
-                <Table.Head>Employee</Table.Head>
-                <Table.Head>Date</Table.Head>
-                <Table.Head>Clock In</Table.Head>
-                <Table.Head>Clock Out</Table.Head>
-                <Table.Head>Hours Worked</Table.Head>
-                <Table.Head>Status</Table.Head>
-                <Table.Head>Notes</Table.Head>
-              </Table.Row>
-            </Table.Header>
-            <Table.Body>
-              {records.map((record) => (
-                <Table.Row key={record.id}>
-                  <Table.Cell>
-                    <div className="flex items-center">
-                      <div className="h-8 w-8 flex-shrink-0">
-                        <div className="h-8 w-8 rounded-full bg-gray-300 flex items-center justify-center">
-                          <span className="text-xs font-medium text-gray-700">
-                            {record.employee.firstName[0]}{record.employee.lastName[0]}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="ml-3">
-                        <div className="text-sm font-medium text-gray-900">
-                          {record.employee.firstName} {record.employee.lastName}
-                        </div>
-                        <div className="text-sm text-gray-500">{record.employee.employeeId}</div>
-                      </div>
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="text-sm text-gray-900">
-                      {format(new Date(record.date), 'MMM dd, yyyy')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="text-sm text-gray-900">
-                      {record.checkIn ? format(new Date(record.checkIn), 'HH:mm') : 'N/A'}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="text-sm text-gray-900">
-                      {record.checkOut ? format(new Date(record.checkOut), 'HH:mm') : 'N/A'}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="text-sm text-gray-900">
-                      {record.hoursWorked ? `${record.hoursWorked}h` : 'N/A'}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell>
-                    {getStatusBadge(record.status)}
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="text-sm text-gray-500">
-                      {record.notes || 'N/A'}
-                    </div>
-                  </Table.Cell>
-                </Table.Row>
-              ))}
-            </Table.Body>
-          </Table>
+      {tab === 'daily' && (
+        <>
+          <div className="flex flex-wrap items-baseline gap-x-3 text-sm text-gray-600">
+            <span className="font-medium text-gray-900">{longDate(date)}</span>
+            {daily?.dayType === 'HOLIDAY' && <Badge variant="info">Holiday: {daily.holiday}</Badge>}
+            {daily?.dayType === 'WEEKLY_OFF' && <Badge variant="default">Weekly off</Badge>}
+            {daily?.rules && <span>Work hours {daily.rules.workStart}–{daily.rules.workEnd}</span>}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+            {SUMMARY.map(([k, label]) => (
+              <button key={k} type="button" onClick={() => setStatus(status === k ? '' : k)}
+                className={`rounded-lg border p-3 text-left transition ${status === k ? 'border-indigo-500 ring-1 ring-indigo-500' : 'border-gray-200 hover:border-gray-300'} bg-white`}>
+                <div className="text-2xl font-semibold tabular-nums">{daily?.summary?.[k] ?? '–'}</div>
+                <div className="text-xs text-gray-500">{label}</div>
+              </button>
+            ))}
+          </div>
 
-          {records.length === 0 && (
-            <div className="text-center py-12">
-              <ClockIcon className="mx-auto h-12 w-12 text-gray-400" />
-              <h3 className="mt-2 text-sm font-medium text-gray-900">No attendance records</h3>
-              <p className="mt-1 text-sm text-gray-500">
-                No attendance records found for the selected criteria.
-              </p>
+          <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
+            {dailyLoading ? <div className="py-16 flex justify-center"><LoadingSpinner /></div>
+              : !daily?.rows?.length ? <p className="py-16 text-center text-sm text-gray-500">No employees match.</p>
+                : (
+                  <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-gray-200 text-sm">
+                      <thead className="bg-gray-50">
+                        <tr>
+                          <th className="px-4 py-3 text-left font-medium text-gray-600">Employee</th>
+                          <th className="px-4 py-3 text-left font-medium text-gray-600">Department</th>
+                          <th className="px-4 py-3 text-left font-medium text-gray-600">Status</th>
+                          <th className="px-4 py-3 text-left font-medium text-gray-600">Check-in</th>
+                          <th className="px-4 py-3 text-left font-medium text-gray-600">Check-out</th>
+                          <th className="px-4 py-3 text-right font-medium text-gray-600">Hours</th>
+                          <th className="px-4 py-3" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {daily.rows.map((r) => {
+                          const meta = STATUS_META[r.status] || STATUS_META.ABSENT
+                          return (
+                            <tr key={r.employee.id} className="hover:bg-gray-50">
+                              <td className="px-4 py-2.5">
+                                <button type="button" onClick={() => setCalendarFor(r.employee)} className="font-medium text-gray-900 hover:text-indigo-700 text-left">
+                                  {r.employee.firstName} {r.employee.lastName}
+                                </button>
+                                <div className="text-xs text-gray-500">{r.employee.employeeId}</div>
+                              </td>
+                              <td className="px-4 py-2.5 text-gray-700">{r.employee.department?.name || '—'}</td>
+                              <td className="px-4 py-2.5">
+                                <Badge variant={meta.badge} size="sm">{meta.label}</Badge>
+                                {r.source === 'MANUAL' && <div className="text-xs text-gray-500 mt-0.5" title={r.correctionReason}>Corrected</div>}
+                                {r.notes && <div className="text-xs text-amber-700 mt-0.5">{r.notes}</div>}
+                                {(r.leave || r.holiday) && <div className="text-xs text-gray-500 mt-0.5">{r.leave || r.holiday}</div>}
+                              </td>
+                              <td className="px-4 py-2.5 tabular-nums">{timeOf(r.checkIn, timeZone) || '—'}</td>
+                              <td className="px-4 py-2.5 tabular-nums">{timeOf(r.checkOut, timeZone) || (r.checkIn ? <span className="text-gray-400">—</span> : '—')}</td>
+                              <td className="px-4 py-2.5 text-right tabular-nums">{r.hoursWorked ?? '—'}</td>
+                              <td className="px-4 py-2.5 text-right">
+                                {canCorrect && !['NOT_CHECKED_IN'].includes(r.status) && (
+                                  <button type="button" onClick={() => setCorrecting(r)} className="text-xs text-indigo-600 hover:text-indigo-900">Correct</button>
+                                )}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+          </div>
+        </>
+      )}
+
+      {tab === 'monthly' && (
+        <>
+          <p className="text-sm text-gray-600">
+            <span className="font-medium text-gray-900">{monthName(month)}</span>
+            {monthly && monthly.asOf < monthly.last && ` · up to ${longDate(monthly.asOf)}`}
+            {' '}· Attendance % = (days attended + approved leave) ÷ working days. Half day counts as 0.5.
+          </p>
+
+          {monthly?.departments?.length > 1 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {monthly.departments.map((d) => (
+                <div key={d.department} className="bg-white rounded-lg border border-gray-200 p-3">
+                  <div className="text-sm font-medium text-gray-900">{d.department}</div>
+                  <div className="text-2xl font-semibold tabular-nums">{d.attendancePercent ?? '–'}%</div>
+                  <div className="text-xs text-gray-500">{d.employees} employee(s) · {d.absent} absent · {d.late} late</div>
+                </div>
+              ))}
             </div>
           )}
-        </div>
-      </div>
 
-      {/* Pagination */}
-      {pagination && pagination.pages > 1 && (
-        <div className="flex items-center justify-between">
-          <div className="text-sm text-gray-700">
-            Showing {((pagination.page - 1) * pagination.limit) + 1} to{' '}
-            {Math.min(pagination.page * pagination.limit, pagination.total)} of{' '}
-            {pagination.total} results
+          <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
+            {monthlyLoading ? <div className="py-16 flex justify-center"><LoadingSpinner /></div>
+              : !monthly?.rows?.length ? <p className="py-16 text-center text-sm text-gray-500">No employees match.</p>
+                : (
+                  <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-gray-200 text-sm">
+                      <thead className="bg-gray-50">
+                        <tr>
+                          <th className="px-4 py-3 text-left font-medium text-gray-600">Employee</th>
+                          {['Working days', 'Present', 'Late', 'Half day', 'WFH', 'On leave', 'Absent', 'Hours', 'Attendance'].map((h) => (
+                            <th key={h} className="px-3 py-3 text-right font-medium text-gray-600 whitespace-nowrap">{h}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {monthly.rows.map((r) => (
+                          <tr key={r.employee.id} className="hover:bg-gray-50 cursor-pointer" onClick={() => setCalendarFor(r.employee)}>
+                            <td className="px-4 py-2.5">
+                              <div className="font-medium text-gray-900">{r.employee.firstName} {r.employee.lastName}</div>
+                              <div className="text-xs text-gray-500">
+                                {r.employee.employeeId}{r.employee.department?.name && ` · ${r.employee.department.name}`}
+                                {r.corrections > 0 && ` · ${r.corrections} correction(s)`}
+                                {r.missingCheckOut > 0 && <span className="text-amber-700"> · {r.missingCheckOut} missing check-out(s)</span>}
+                              </div>
+                            </td>
+                            {[r.workingDays, r.counts.PRESENT, r.counts.LATE, r.counts.HALF_DAY, r.counts.WORK_FROM_HOME, r.counts.ON_LEAVE].map((v, i) => (
+                              <td key={i} className="px-3 py-2.5 text-right tabular-nums">{v}</td>
+                            ))}
+                            <td className={`px-3 py-2.5 text-right tabular-nums ${r.counts.ABSENT ? 'text-red-700 font-medium' : ''}`}>{r.counts.ABSENT}</td>
+                            <td className="px-3 py-2.5 text-right tabular-nums">{r.hoursWorked}</td>
+                            <td className="px-3 py-2.5 text-right tabular-nums font-medium">{r.attendancePercent == null ? '—' : `${r.attendancePercent}%`}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
           </div>
-          <div className="flex space-x-2">
-            <button
-              onClick={() => setPage(page - 1)}
-              disabled={page === 1}
-              className="btn-outline disabled:opacity-50"
-            >
-              Previous
-            </button>
-            <button
-              onClick={() => setPage(page + 1)}
-              disabled={page === pagination.pages}
-              className="btn-outline disabled:opacity-50"
-            >
-              Next
-            </button>
-          </div>
-        </div>
+          <p className="text-xs text-gray-500">Click an employee to see their calendar{canCorrect && ' and correct a day'}.</p>
+        </>
       )}
+
+      {correcting && <CorrectionModal target={correcting} timeZone={timeZone} onClose={() => setCorrecting(null)} />}
+      <EmployeeMonthModal
+        employee={calendarFor}
+        month={tab === 'daily' ? date.slice(0, 7) : month}
+        timeZone={timeZone}
+        canCorrect={canCorrect}
+        onClose={() => setCalendarFor(null)}
+      />
+      <ConfirmDialog
+        open={confirmResync}
+        onClose={() => setConfirmResync(false)}
+        onConfirm={() => resync.mutate()}
+        title="Recalculate attendance?"
+        message="Every day with check-ins is recalculated using the current Settings rules (for example after changing work hours). Admin corrections are kept."
+        confirmLabel="Recalculate"
+        loading={resync.isLoading}
+      />
     </div>
   )
 }

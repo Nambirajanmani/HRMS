@@ -1,619 +1,370 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from 'react-query';
-import {
-  ArrowLeftIcon,
-  PencilIcon,
-  EnvelopeIcon,
-  PhoneIcon,
-  CalendarIcon,
-  BuildingOfficeIcon,
-  UserIcon,
-  TrashIcon,
-  ExclamationTriangleIcon
-} from '@heroicons/react/24/outline';
-import { employeeAPI } from '../../services/api';
-import Badge from '../../components/UI/Badge';
-import LoadingSpinner from '../../components/UI/LoadingSpinner';
-import Modal from '../../components/UI/Modal';
-import Alert from '../../components/UI/Alert';
-import { useAuth } from '../../contexts/AuthContext';
-import { format } from 'date-fns';
-import { cn } from '../../utils/cn';
 import toast from 'react-hot-toast';
+import { ArrowLeftIcon, PencilSquareIcon, EnvelopeIcon, PhoneIcon } from '@heroicons/react/24/outline';
+import { employeeAPI } from '../../services/api';
+import { useAuth } from '../../contexts/AuthContext';
+import Badge from '../../components/UI/Badge';
+import Modal from '../../components/UI/Modal';
+import ConfirmDialog from '../../components/UI/ConfirmDialog';
+import LoadingSpinner from '../../components/UI/LoadingSpinner';
+import EmployeeSalaryTab from './EmployeeSalaryTab';
+import EmployeeDocumentsTab from './EmployeeDocumentsTab';
+
+const WORKING = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
+const STATUS = {
+  ACTIVE: ['success', 'Active'], PROBATION: ['warning', 'Probation'], ON_LEAVE: ['info', 'On leave'],
+  INACTIVE: ['default', 'Inactive'], TERMINATED: ['error', 'Exited']
+};
+const EXIT_TYPES = {
+  RESIGNATION: 'Resignation', TERMINATION: 'Termination', RETIREMENT: 'Retirement',
+  END_OF_CONTRACT: 'End of contract', OTHER: 'Other'
+};
+const ATTENDANCE_LABELS = { PRESENT: 'Present', LATE: 'Late', HALF_DAY: 'Half day', WORK_FROM_HOME: 'Work from home', ABSENT: 'Absent' };
+
+const fmtDate = (d) => (d ? new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '—');
+const label = (v) => (v ? String(v).replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase()) : '—');
+
+const Field = ({ name, children }) => (
+  <div>
+    <dt className="text-xs font-medium text-gray-500">{name}</dt>
+    <dd className="mt-0.5 text-sm text-gray-900 break-words">{children || '—'}</dd>
+  </div>
+);
+
+const Section = ({ title, children }) => (
+  <section className="bg-white rounded-lg border border-gray-200 p-5">
+    <h3 className="text-sm font-semibold text-gray-900 mb-4">{title}</h3>
+    <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">{children}</dl>
+  </section>
+);
 
 const EmployeeDetail = () => {
-  // Hooks for state management
   const { id } = useParams();
   const navigate = useNavigate();
-  const { user, hasPermission } = useAuth();
   const queryClient = useQueryClient();
+  const { can } = useAuth();
 
-  // Validate employee ID
-  if (!id || id === 'undefined' || !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id)) {
-    return (
-      <div className="text-center py-12">
-        <Alert variant="error" title="Invalid Employee ID">
-          The employee ID provided is invalid.
-        </Alert>
-        <Link to="/employees" className="btn-primary mt-4">
-          Back to Employees
-        </Link>
-      </div>
-    );
-  }
+  const [tab, setTab] = useState('overview');
+  const [action, setAction] = useState(null); // 'deactivate' | 'reactivate' | 'exit' | 'delete' | 'revoke'
+  const [credentials, setCredentials] = useState(null);
 
-  const [activeTab, setActiveTab] = useState('overview');
-  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const { data, isLoading, error } = useQuery(['employee', id], () => employeeAPI.getById(id));
+  const employee = data?.data;
 
-  // Fetch employee data
-  const { data, isLoading, error } = useQuery(
-    ['employee', id],
-    () => employeeAPI.getById(id),
-    {
-      enabled: !!id,
-      staleTime: 5 * 60 * 1000, // 5 minutes
-    }
-  );
+  const refresh = () => {
+    queryClient.invalidateQueries(['employee', id]);
+    queryClient.invalidateQueries('employees');
+  };
+  const onError = (err) => toast.error(err?.message || 'Action failed');
+  const done = (res) => { toast.success(res?.message || 'Done'); setAction(null); refresh(); };
 
-  // Delete employee mutation
-  const deleteMutation = useMutation(
-    () => employeeAPI.delete(id),
-    {
-      onSuccess: () => {
-        queryClient.invalidateQueries('employees');
-        toast.success('Employee terminated successfully!');
-        navigate('/employees');
-      },
-      onError: (error) => {
-        toast.error(error.response?.data?.message || 'Failed to terminate employee');
-      }
-    }
-  );
+  const deactivate = useMutation((reason) => employeeAPI.deactivate(id, reason), { onSuccess: done, onError });
+  const reactivate = useMutation((reason) => employeeAPI.reactivate(id, reason), { onSuccess: done, onError });
+  const exit = useMutation((payload) => employeeAPI.exit(id, payload), { onSuccess: done, onError });
+  const revoke = useMutation(() => employeeAPI.revokeAccess(id), { onSuccess: done, onError });
+  const remove = useMutation(() => employeeAPI.delete(id), {
+    onSuccess: (res) => { toast.success(res?.message || 'Deleted'); queryClient.invalidateQueries('employees'); navigate('/employees'); },
+    onError: (err) => { onError(err); setAction(null); }
+  });
+  const approve = useMutation(() => employeeAPI.approve(id), {
+    onSuccess: (res) => {
+      setCredentials({ ...res.data.credentials, emailSent: res.data.emailSent });
+      toast.success(res?.message || 'Login approved');
+      refresh();
+    },
+    onError
+  });
 
-  // Memoized employee data
-  const employee = useMemo(() => data?.data, [data]);
-
-  // Tab configuration
-  const tabs = useMemo(() => [
-    { id: 'overview', name: 'Overview' },
-    { id: 'attendance', name: 'Attendance' },
-    { id: 'leave', name: 'Leave History' },
-    { id: 'documents', name: 'Documents' },
-    { id: 'performance', name: 'Performance' },
-  ], []);
-
-  // Event handlers using useCallback
-  const handleTabChange = useCallback((tabId) => {
-    setActiveTab(tabId);
-  }, []);
-
-  const handleDeleteClick = useCallback(() => {
-    setShowDeleteModal(true);
-  }, []);
-
-  const handleDeleteConfirm = useCallback(() => {
-    deleteMutation.mutate();
-    setShowDeleteModal(false);
-  }, [deleteMutation]);
-
-  const handleDeleteCancel = useCallback(() => {
-    setShowDeleteModal(false);
-  }, []);
-
-  // Badge rendering functions
-  const getStatusBadge = useCallback((status) => {
-    const variants = {
-      ACTIVE: 'success',
-      INACTIVE: 'warning',
-      TERMINATED: 'error',
-      ON_LEAVE: 'info',
-      PROBATION: 'warning'
-    };
-    return <Badge variant={variants[status] || 'default'}>{status}</Badge>;
-  }, []);
-
-  const getEmploymentTypeBadge = useCallback((type) => {
-    const variants = {
-      FULL_TIME: 'primary',
-      PART_TIME: 'info',
-      CONTRACT: 'warning',
-      INTERN: 'default',
-      CONSULTANT: 'default'
-    };
-    return <Badge variant={variants[type] || 'default'}>{type.replace('_', ' ')}</Badge>;
-  }, []);
-
-  // Render personal information section
-  const renderPersonalInfo = useCallback(() => (
-    <div>
-      <h3 className="text-lg font-medium text-gray-900 mb-4">Personal Information</h3>
-      <dl className="space-y-3">
-        <div>
-          <dt className="text-sm font-medium text-gray-500">Full Name</dt>
-          <dd className="text-sm text-gray-900">
-            {employee.firstName} {employee.middleName} {employee.lastName}
-          </dd>
-        </div>
-        {employee.dateOfBirth && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Date of Birth</dt>
-            <dd className="text-sm text-gray-900">
-              {format(new Date(employee.dateOfBirth), 'MMM dd, yyyy')}
-            </dd>
-          </div>
-        )}
-        {employee.gender && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Gender</dt>
-            <dd className="text-sm text-gray-900">{employee.gender}</dd>
-          </div>
-        )}
-        {employee.maritalStatus && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Marital Status</dt>
-            <dd className="text-sm text-gray-900">{employee.maritalStatus}</dd>
-          </div>
-        )}
-        {employee.nationality && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Nationality</dt>
-            <dd className="text-sm text-gray-900">{employee.nationality}</dd>
-          </div>
-        )}
-        {employee.address && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Address</dt>
-            <dd className="text-sm text-gray-900">
-              {employee.address}
-              {employee.city && `, ${employee.city}`}
-              {employee.state && `, ${employee.state}`}
-              {employee.zipCode && ` ${employee.zipCode}`}
-              {employee.country && `, ${employee.country}`}
-            </dd>
-          </div>
-        )}
-        {(employee.emergencyContactName || employee.emergencyContactPhone) && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Emergency Contact</dt>
-            <dd className="text-sm text-gray-900">
-              {employee.emergencyContactName}
-              {employee.emergencyContactPhone && ` - ${employee.emergencyContactPhone}`}
-              {employee.emergencyContactRelation && ` (${employee.emergencyContactRelation})`}
-            </dd>
-          </div>
-        )}
-      </dl>
-    </div>
-  ), [employee]);
-
-  // Render employment information section
-  const renderEmploymentInfo = useCallback(() => (
-    <div>
-      <h3 className="text-lg font-medium text-gray-900 mb-4">Employment Information</h3>
-      <dl className="space-y-3">
-        <div>
-          <dt className="text-sm font-medium text-gray-500">Manager</dt>
-          <dd className="text-sm text-gray-900">
-            {employee.manager ?
-              `${employee.manager.firstName} ${employee.manager.lastName}` :
-              'N/A'
-            }
-          </dd>
-        </div>
-        {employee.baseSalary && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Base Salary</dt>
-            <dd className="text-sm text-gray-900">
-              {employee.currency || 'USD'} {employee.baseSalary}
-            </dd>
-          </div>
-        )}
-        {employee.probationEndDate && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Probation End Date</dt>
-            <dd className="text-sm text-gray-900">
-              {format(new Date(employee.probationEndDate), 'MMM dd, yyyy')}
-            </dd>
-          </div>
-        )}
-        {employee.terminationDate && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Termination Date</dt>
-            <dd className="text-sm text-gray-900">
-              {format(new Date(employee.terminationDate), 'MMM dd, yyyy')}
-              {employee.terminationReason && (
-                <div className="text-xs text-gray-500 mt-1">
-                  Reason: {employee.terminationReason}
-                </div>
-              )}
-            </dd>
-          </div>
-        )}
-        {employee.skills && employee.skills.length > 0 && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Skills</dt>
-            <dd className="text-sm text-gray-900">
-              <div className="flex flex-wrap gap-2 mt-1">
-                {employee.skills.map((skill, index) => (
-                  <Badge key={index} variant="primary" size="sm">
-                    {skill}
-                  </Badge>
-                ))}
-              </div>
-            </dd>
-          </div>
-        )}
-        {employee.qualifications && employee.qualifications.length > 0 && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Qualifications</dt>
-            <dd className="text-sm text-gray-900">
-              <div className="flex flex-wrap gap-2 mt-1">
-                {employee.qualifications.map((qualification, index) => (
-                  <Badge key={index} variant="info" size="sm">
-                    {qualification}
-                  </Badge>
-                ))}
-              </div>
-            </dd>
-          </div>
-        )}
-        {employee.bio && (
-          <div>
-            <dt className="text-sm font-medium text-gray-500">Bio</dt>
-            <dd className="text-sm text-gray-900">{employee.bio}</dd>
-          </div>
-        )}
-      </dl>
-    </div>
-  ), [employee]);
-
-  // Render tab content
-  const renderTabContent = useCallback(() => {
-    switch (activeTab) {
-      case 'overview':
-        return (
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            {renderPersonalInfo()}
-            {renderEmploymentInfo()}
-          </div>
-        );
-      case 'attendance':
-        return (
-          <div className="space-y-4">
-            <h3 className="text-lg font-medium text-gray-900">Recent Attendance</h3>
-            {employee.attendanceRecords && employee.attendanceRecords.length > 0 ? (
-              <div className="space-y-2">
-                {employee.attendanceRecords.map((record) => (
-                  <div key={record.id} className="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
-                    <div>
-                      <div className="text-sm font-medium text-gray-900">
-                        {format(new Date(record.date), 'MMM dd, yyyy')}
-                      </div>
-                      <div className="text-xs text-gray-500">
-                        {record.checkIn && `In: ${format(new Date(record.checkIn), 'HH:mm')}`}
-                        {record.checkOut && ` | Out: ${format(new Date(record.checkOut), 'HH:mm')}`}
-                        {record.hoursWorked && ` | ${record.hoursWorked}h worked`}
-                      </div>
-                    </div>
-                    <Badge variant={record.status === 'PRESENT' ? 'success' : 'warning'}>
-                      {record.status}
-                    </Badge>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-gray-500">No attendance records found</p>
-            )}
-          </div>
-        );
-      case 'leave':
-        return (
-          <div className="space-y-4">
-            <h3 className="text-lg font-medium text-gray-900">Leave History</h3>
-            {employee.leaveRequests && employee.leaveRequests.length > 0 ? (
-              <div className="space-y-2">
-                {employee.leaveRequests.map((request) => (
-                  <div key={request.id} className="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
-                    <div>
-                      <div className="text-sm font-medium text-gray-900">
-                        {request.policy?.name} ({request.days} days)
-                      </div>
-                      <div className="text-xs text-gray-500">
-                        {format(new Date(request.startDate), 'MMM dd')} - {format(new Date(request.endDate), 'MMM dd, yyyy')}
-                      </div>
-                    </div>
-                    <Badge variant={request.status === 'APPROVED' ? 'success' : request.status === 'REJECTED' ? 'error' : 'warning'}>
-                      {request.status}
-                    </Badge>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-gray-500">No leave requests found</p>
-            )}
-          </div>
-        );
-      case 'documents':
-        return (
-          <div className="text-center py-12">
-            <p className="text-gray-500">Employee documents will be displayed here</p>
-          </div>
-        );
-      case 'performance':
-        return (
-          <div className="text-center py-12">
-            <p className="text-gray-500">Performance reviews will be displayed here</p>
-          </div>
-        );
-      default:
-        return null;
-    }
-  }, [activeTab, employee, renderPersonalInfo, renderEmploymentInfo]);
-
-  // Loading state
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <LoadingSpinner size="lg" />
-      </div>
-    );
-  }
-
-  // Error state
+  if (isLoading) return <div className="py-24 flex justify-center"><LoadingSpinner size="lg" /></div>;
   if (error || !employee) {
     return (
-      <div className="text-center py-12">
-        <Alert variant="error" title="Error">
-          {error?.message || 'Employee not found'}
-        </Alert>
-        <Link to="/employees" className="btn-primary mt-4">
-          Back to Employees
-        </Link>
+      <div className="py-24 text-center">
+        <p className="text-gray-700">{error?.message || 'Employee not found'}</p>
+        <Link to="/employees" className="mt-4 inline-block text-indigo-600 hover:text-indigo-800">Back to employees</Link>
       </div>
     );
   }
 
+  const working = WORKING.includes(employee.employmentStatus);
+  const loginActive = !!employee.user?.isActive;
+  const [statusVariant, statusLabel] = STATUS[employee.employmentStatus] || ['default', employee.employmentStatus];
+  const canSalary = can('payroll.view');
+  const tabs = [
+    ['overview', 'Overview'],
+    ['attendance', 'Attendance & leave'],
+    ...(canSalary ? [['salary', 'Salary']] : []),
+    ['documents', `Documents (${employee.documents?.length || 0})`]
+  ];
+  const att = employee.attendanceSummary?.byStatus || {};
+
   return (
-    <div className="space-y-6 animate-fadeIn">
+    <div className="space-y-6">
+      <Link to="/employees" className="inline-flex items-center text-sm text-gray-600 hover:text-gray-900">
+        <ArrowLeftIcon className="h-4 w-4 mr-1" /> Employees
+      </Link>
+
       {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center space-x-4">
-          <Link
-            to="/employees"
-            className="btn-outline hover:shadow-md transition-all duration-200"
-          >
-            <ArrowLeftIcon className="h-5 w-5 mr-2" />
-            Back
-          </Link>
-          <div>
-            <h1 className="text-2xl font-bold text-gray-900">
-              {employee.firstName} {employee.lastName}
-            </h1>
-            <p className="text-sm text-gray-500">Employee ID: {employee.employeeId}</p>
+      <div className="bg-white rounded-lg border border-gray-200 p-5 flex flex-col lg:flex-row lg:items-start gap-5">
+        <div className="flex items-start gap-4 flex-1 min-w-0">
+          <div className="h-16 w-16 flex-shrink-0 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center text-xl font-semibold">
+            {employee.firstName?.[0]}{employee.lastName?.[0]}
           </div>
-        </div>
-        {hasPermission(['ADMIN', 'HR']) && (
-          <div className="flex space-x-3">
-            <Link
-              to={`/employees/${id}/edit`}
-              className="btn-outline hover:shadow-md transition-all duration-200"
-            >
-              <PencilIcon className="h-5 w-5 mr-2" />
-              Edit Employee
-            </Link>
-            {employee.employmentStatus !== 'TERMINATED' && (
-              <button
-                onClick={handleDeleteClick}
-                className="inline-flex items-center px-4 py-2 border border-red-300 text-sm font-medium rounded-md text-red-700 bg-white hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500 transition-all duration-200"
-              >
-                <TrashIcon className="h-5 w-5 mr-2" />
-                Terminate
-              </button>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl font-bold text-gray-900">{employee.firstName} {employee.middleName} {employee.lastName}</h1>
+              <Badge variant={statusVariant}>{statusLabel}</Badge>
+              <Badge variant={loginActive ? 'success' : 'warning'} size="sm">{loginActive ? 'Login approved' : 'Login not approved'}</Badge>
+            </div>
+            <p className="mt-1 text-sm text-gray-600">
+              <span className="font-mono">{employee.employeeId}</span>
+              {employee.position?.title && ` · ${employee.position.title}`}
+              {employee.department?.name && ` · ${employee.department.name}`}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm text-gray-600">
+              <span className="inline-flex items-center"><EnvelopeIcon className="h-4 w-4 mr-1" />{employee.email}</span>
+              {employee.phone && <span className="inline-flex items-center"><PhoneIcon className="h-4 w-4 mr-1" />{employee.phone}</span>}
+            </div>
+            {employee.employmentStatus === 'TERMINATED' && (
+              <p className="mt-2 text-sm text-red-700">Exited on {fmtDate(employee.terminationDate)}{employee.terminationReason && ` — ${label(employee.terminationReason.split(':')[0])}: ${employee.terminationReason.split(':').slice(1).join(':').trim()}`}</p>
             )}
           </div>
-        )}
-      </div>
+        </div>
 
-      {/* Employee Profile Card */}
-      <div className="card hover:shadow-md transition-shadow duration-200">
-        <div className="card-content p-6">
-          <div className="flex items-start space-x-6">
-            <div className="flex-shrink-0">
-              <div className="h-24 w-24 rounded-full bg-gradient-to-br from-indigo-400 to-indigo-600 flex items-center justify-center shadow-lg">
-                <span className="text-2xl font-medium text-white">
-                  {employee.firstName[0]}{employee.lastName[0]}
-                </span>
-              </div>
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                <div className="space-y-4">
-                  <h3 className="text-sm font-medium text-gray-500">Contact Information</h3>
-                  <div className="space-y-3">
-                    <div className="flex items-center text-sm text-gray-900">
-                      <EnvelopeIcon className="h-4 w-4 mr-2 text-gray-400" />
-                      <a href={`mailto:${employee.email}`} className="hover:text-indigo-600 transition-colors">
-                        {employee.email}
-                      </a>
-                    </div>
-                    {employee.phone && (
-                      <div className="flex items-center text-sm text-gray-900">
-                        <PhoneIcon className="h-4 w-4 mr-2 text-gray-400" />
-                        <a href={`tel:${employee.phone}`} className="hover:text-indigo-600 transition-colors">
-                          {employee.phone}
-                        </a>
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="space-y-4">
-                  <h3 className="text-sm font-medium text-gray-500">Employment Details</h3>
-                  <div className="space-y-3">
-                    <div className="flex items-center text-sm text-gray-900">
-                      <BuildingOfficeIcon className="h-4 w-4 mr-2 text-gray-400" />
-                      {employee.department?.name || 'N/A'}
-                    </div>
-                    <div className="flex items-center text-sm text-gray-900">
-                      <UserIcon className="h-4 w-4 mr-2 text-gray-400" />
-                      {employee.position?.title || 'N/A'}
-                    </div>
-                    <div className="flex items-center text-sm text-gray-900">
-                      <CalendarIcon className="h-4 w-4 mr-2 text-gray-400" />
-                      Hired {format(new Date(employee.hireDate), 'MMM dd, yyyy')}
-                    </div>
-                  </div>
-                </div>
-                <div className="space-y-4">
-                  <h3 className="text-sm font-medium text-gray-500">Status & Type</h3>
-                  <div className="space-y-3">
-                    <div>{getStatusBadge(employee.employmentStatus)}</div>
-                    <div>{getEmploymentTypeBadge(employee.employmentType)}</div>
-                    {employee.manager && (
-                      <div className="text-sm text-gray-900">
-                        Reports to: {employee.manager.firstName} {employee.manager.lastName}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
+        {/* Actions */}
+        <div className="flex flex-wrap gap-2 lg:justify-end">
+          {can('employees.update') && (
+            <Link to={`/employees/${id}/edit`} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">
+              <PencilSquareIcon className="h-4 w-4 mr-1" /> Edit
+            </Link>
+          )}
+          {can('users.manage') && working && (
+            <button type="button" onClick={() => approve.mutate()} disabled={approve.isLoading}
+              className="px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+              {loginActive ? 'Reset password' : 'Approve login'}
+            </button>
+          )}
+          {can('users.manage') && loginActive && (
+            <button type="button" onClick={() => setAction('revoke')} className="px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">
+              Revoke login
+            </button>
+          )}
+          {can('employees.deactivate') && (working ? (
+            <>
+              <button type="button" onClick={() => setAction('deactivate')} className="px-3 py-2 text-sm rounded-md border border-amber-300 text-amber-800 hover:bg-amber-50">Deactivate</button>
+              <button type="button" onClick={() => setAction('exit')} className="px-3 py-2 text-sm rounded-md border border-red-300 text-red-700 hover:bg-red-50">Record exit</button>
+            </>
+          ) : (
+            <button type="button" onClick={() => setAction('reactivate')} className="px-3 py-2 text-sm rounded-md border border-green-300 text-green-800 hover:bg-green-50">Reactivate</button>
+          ))}
+          {can('employees.deactivate') && (
+            <button type="button" onClick={() => setAction('delete')} className="px-3 py-2 text-sm rounded-md text-gray-500 hover:text-red-700 hover:bg-red-50">Delete…</button>
+          )}
         </div>
       </div>
 
-      {/* Subordinates Section (for managers) */}
-      {employee.subordinates && employee.subordinates.length > 0 && (
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-medium text-gray-900">Team Members</h3>
-          </div>
-          <div className="card-content">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {employee.subordinates.map((subordinate) => (
-                subordinate.id ? (
-                  <Link
-                    key={subordinate.id}
-                    to={`/employees/${subordinate.id}`}
-                    className="flex items-center p-3 bg-gray-50 rounded-lg hover:bg-gray-100 transition-colors"
-                  >
-                    <div className="h-8 w-8 rounded-full bg-indigo-100 flex items-center justify-center mr-3">
-                      <span className="text-xs font-medium text-indigo-800">
-                        {subordinate.firstName[0]}{subordinate.lastName[0]}
-                      </span>
-                    </div>
-                    <div>
-                      <div className="text-sm font-medium text-gray-900">
-                        {subordinate.firstName} {subordinate.lastName}
-                      </div>
-                      <div className="text-xs text-gray-500">
-                        {subordinate.position?.title || 'N/A'}
-                      </div>
-                    </div>
-                  </Link>
-                ) : (
-                  <div
-                    key={`subordinate-${Math.random()}`}
-                    className="flex items-center p-3 bg-gray-50 rounded-lg"
-                  >
-                    <div className="h-8 w-8 rounded-full bg-gray-100 flex items-center justify-center mr-3">
-                      <span className="text-xs font-medium text-gray-600">
-                        ??
-                      </span>
-                    </div>
-                    <div>
-                      <div className="text-sm font-medium text-gray-900">
-                        {subordinate.firstName} {subordinate.lastName}
-                      </div>
-                      <div className="text-xs text-gray-500">
-                        Invalid data
-                      </div>
-                    </div>
-                  </div>
-                )
-              ))}
-            </div>
-          </div>
+      {/* Tabs */}
+      <div className="border-b border-gray-200 overflow-x-auto">
+        <nav className="flex gap-6" aria-label="Employee sections">
+          {tabs.map(([key, name]) => (
+            <button key={key} type="button" onClick={() => setTab(key)}
+              className={`py-2 text-sm whitespace-nowrap border-b-2 -mb-px ${tab === key ? 'border-indigo-600 text-indigo-700 font-medium' : 'border-transparent text-gray-600 hover:text-gray-900'}`}>
+              {name}
+            </button>
+          ))}
+        </nav>
+      </div>
+
+      {tab === 'overview' && (
+        <div className="space-y-6">
+          <Section title="Job">
+            <Field name="Department">{employee.department && <Link className="text-indigo-700 hover:text-indigo-900" to={`/departments/${employee.department.id}`}>{employee.department.name}</Link>}</Field>
+            <Field name="Designation">{employee.position?.title}</Field>
+            <Field name="Reports to">{employee.manager && <Link className="text-indigo-700 hover:text-indigo-900" to={`/employees/${employee.manager.id}`}>{employee.manager.firstName} {employee.manager.lastName}</Link>}</Field>
+            <Field name="Employment type">{label(employee.employmentType)}</Field>
+            <Field name="Joining date">{fmtDate(employee.hireDate)}</Field>
+            <Field name="Probation ends">{employee.probationEndDate && fmtDate(employee.probationEndDate)}</Field>
+            <Field name="Heads department">{employee.managedDepartments?.map((d) => d.name).join(', ')}</Field>
+            <Field name="Direct reports">{employee.subordinates?.length ? employee.subordinates.map((s) => `${s.firstName} ${s.lastName}`).join(', ') : null}</Field>
+            <Field name="Last login">{employee.user?.lastLoginAt && new Date(employee.user.lastLoginAt).toLocaleString()}</Field>
+          </Section>
+          <Section title="Personal">
+            <Field name="Date of birth">{employee.dateOfBirth && fmtDate(employee.dateOfBirth)}</Field>
+            <Field name="Gender">{employee.gender && label(employee.gender)}</Field>
+            <Field name="Marital status">{employee.maritalStatus && label(employee.maritalStatus)}</Field>
+            <Field name="Nationality">{employee.nationality}</Field>
+          </Section>
+          <Section title="Contact">
+            <Field name="Email">{employee.email}</Field>
+            <Field name="Phone">{employee.phone}</Field>
+            <Field name="Address">{[employee.address, employee.city, employee.state, employee.zipCode, employee.country].filter(Boolean).join(', ')}</Field>
+            <Field name="Emergency contact">{employee.emergencyContactName && `${employee.emergencyContactName}${employee.emergencyContactRelation ? ` (${employee.emergencyContactRelation})` : ''}`}</Field>
+            <Field name="Emergency phone">{employee.emergencyContactPhone}</Field>
+          </Section>
+          <p className="text-xs text-gray-500">
+            Added {fmtDate(employee.createdAt)}{employee.createdBy?.email && ` by ${employee.createdBy.email}`} · last changed {fmtDate(employee.updatedAt)}{employee.updatedBy?.email && ` by ${employee.updatedBy.email}`}
+          </p>
         </div>
       )}
 
-      {/* Tabs */}
-     <div className="border-b border-gray-200">
-  <nav className="-mb-px flex space-x-8">
-    {tabs.map((tab) => (
-      <button
-        key={tab.id}
-        onClick={() => handleTabChange(tab.id)}
-        className={cn(
-          'py-2 px-1 border-b-2 font-medium text-sm transition-colors',
-          activeTab === tab.id
-            ? 'border-primary-500 text-primary-600'
-            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+      {tab === 'attendance' && (
+        <div className="space-y-6">
+          <section className="bg-white rounded-lg border border-gray-200 p-5">
+            <h3 className="text-sm font-semibold text-gray-900 mb-4">Attendance this month ({employee.attendanceSummary?.month})</h3>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              {Object.entries(ATTENDANCE_LABELS).map(([k, v]) => (
+                <div key={k} className="rounded-md bg-gray-50 p-3 text-center">
+                  <div className="text-xl font-semibold tabular-nums">{att[k] || 0}</div>
+                  <div className="text-xs text-gray-500">{v}</div>
+                </div>
+              ))}
+            </div>
+          </section>
+          <section className="bg-white rounded-lg border border-gray-200 p-5">
+            <h3 className="text-sm font-semibold text-gray-900 mb-4">Leave balance {new Date().getFullYear()}</h3>
+            {employee.leaveBalances?.length ? (
+              <table className="min-w-full text-sm">
+                <thead><tr className="text-left text-gray-500"><th className="py-1 font-medium">Leave type</th><th className="py-1 font-medium text-right">Allocated</th><th className="py-1 font-medium text-right">Used</th><th className="py-1 font-medium text-right">Remaining</th></tr></thead>
+                <tbody className="divide-y divide-gray-100">
+                  {employee.leaveBalances.map((b) => (
+                    <tr key={b.id}><td className="py-1.5">{b.policy?.name}</td><td className="py-1.5 text-right tabular-nums">{b.allocated}</td><td className="py-1.5 text-right tabular-nums">{b.used}</td><td className="py-1.5 text-right tabular-nums font-medium">{b.remaining}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : <p className="text-sm text-gray-500">No leave balances allocated for this year.</p>}
+          </section>
+          <section className="bg-white rounded-lg border border-gray-200 p-5">
+            <h3 className="text-sm font-semibold text-gray-900 mb-4">Recent leave</h3>
+            {employee.recentLeave?.length ? (
+              <ul className="divide-y divide-gray-100 text-sm">
+                {employee.recentLeave.map((l) => (
+                  <li key={l.id} className="py-1.5 flex justify-between gap-3">
+                    <span>{l.policy?.name} · {fmtDate(l.startDate)} – {fmtDate(l.endDate)} ({l.days} day{l.days === 1 ? '' : 's'})</span>
+                    <span className="text-gray-600">{label(l.status)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-sm text-gray-500">No leave requests.</p>}
+          </section>
+        </div>
+      )}
+
+      {tab === 'salary' && canSalary && (
+        <div className="bg-white rounded-lg border border-gray-200 p-5">
+          <EmployeeSalaryTab employee={employee} canEdit={can('payroll.manage')} />
+        </div>
+      )}
+
+      {tab === 'documents' && (
+        <div className="bg-white rounded-lg border border-gray-200 p-5">
+          <EmployeeDocumentsTab employee={employee} canEdit={can('employees.update')} />
+        </div>
+      )}
+
+      {/* Dialogs */}
+      <ConfirmDialog
+        open={action === 'deactivate'}
+        onClose={() => setAction(null)}
+        onConfirm={(reason) => deactivate.mutate(reason)}
+        title={`Deactivate ${employee.firstName}?`}
+        message="Their login is disabled immediately. All records are kept and you can reactivate them later."
+        confirmLabel="Deactivate"
+        danger
+        requireReason
+        loading={deactivate.isLoading}
+      />
+      <ConfirmDialog
+        open={action === 'reactivate'}
+        onClose={() => setAction(null)}
+        onConfirm={(reason) => reactivate.mutate(reason)}
+        title={`Reactivate ${employee.firstName}?`}
+        message="They become an active employee again. Their login stays off until you choose Approve login."
+        confirmLabel="Reactivate"
+        requireReason
+        loading={reactivate.isLoading}
+      />
+      <ConfirmDialog
+        open={action === 'revoke'}
+        onClose={() => setAction(null)}
+        onConfirm={() => revoke.mutate()}
+        title="Revoke portal login?"
+        message={`${employee.firstName} will be signed out and cannot log in until their login is approved again.`}
+        confirmLabel="Revoke"
+        danger
+        loading={revoke.isLoading}
+      />
+      <ConfirmDialog
+        open={action === 'delete'}
+        onClose={() => setAction(null)}
+        onConfirm={() => remove.mutate()}
+        title="Delete this employee permanently?"
+        message="Only for records created by mistake. This is refused if the employee has any attendance, leave, payroll or documents; use Deactivate or Record exit instead. This cannot be undone."
+        confirmLabel="Delete permanently"
+        danger
+        loading={remove.isLoading}
+      />
+
+      <Modal open={action === 'exit'} onClose={() => setAction(null)} title={`Record exit for ${employee.firstName}`} size="sm">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            exit.mutate({ lastWorkingDay: fd.get('lastWorkingDay'), exitType: fd.get('exitType'), reason: fd.get('reason') });
+          }}
+          className="space-y-4"
+        >
+          <p className="text-sm text-gray-600">Their status becomes Exited and their login is disabled. Records are kept.</p>
+          <div>
+            <label htmlFor="exit-lwd" className="block text-sm font-medium text-gray-700 mb-1">Last working day</label>
+            <input id="exit-lwd" name="lastWorkingDay" type="date" required max={new Date().toISOString().slice(0, 10)}
+              min={employee.hireDate?.slice(0, 10)} defaultValue={new Date().toISOString().slice(0, 10)}
+              className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
+          </div>
+          <div>
+            <label htmlFor="exit-type" className="block text-sm font-medium text-gray-700 mb-1">Exit type</label>
+            <select id="exit-type" name="exitType" className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+              {Object.entries(EXIT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="exit-reason" className="block text-sm font-medium text-gray-700 mb-1">Reason <span className="text-red-600">*</span></label>
+            <textarea id="exit-reason" name="reason" rows={3} required minLength={3} maxLength={500}
+              className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
+          </div>
+          {employee.subordinates?.length > 0 && (
+            <p className="text-sm text-amber-700">{employee.subordinates.length} employee(s) report to {employee.firstName}. Give them a new manager first.</p>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setAction(null)} className="px-4 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">Cancel</button>
+            <button type="submit" disabled={exit.isLoading} className="px-4 py-2 text-sm rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50">
+              {exit.isLoading ? 'Saving…' : 'Record exit'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal open={!!credentials} onClose={() => setCredentials(null)} title="Login approved" size="sm">
+        {credentials && (
+          <div className="space-y-4 text-sm">
+            <p className="text-gray-700">
+              {credentials.emailSent ? 'These details were also emailed to the employee.' : 'Share these details with the employee. The password will not be shown again.'}
+              {' '}They will be asked to set their own password when they first log in.
+            </p>
+            <div className="rounded-md bg-gray-50 border border-gray-200 p-3 font-mono space-y-1">
+              <div>Email: {credentials.email}</div>
+              <div>Password: {credentials.password}</div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => { navigator.clipboard?.writeText(`Email: ${credentials.email}\nPassword: ${credentials.password}`); toast.success('Copied'); }}
+                className="px-3 py-2 rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">Copy</button>
+              <button type="button" onClick={() => setCredentials(null)} className="px-3 py-2 rounded-md bg-indigo-600 text-white hover:bg-indigo-700">Done</button>
+            </div>
+          </div>
         )}
-      >
-        {tab.name}
-      </button>
-    ))}
-  </nav>
-</div>
-
-{/* Tab Content */}
-<div className="card">
-  <div className="card-content p-6">
-    {renderTabContent()}
-  </div>
-</div>
-
-{/* Delete Confirmation Modal */}
-<Modal
-  open={showDeleteModal}
-  onClose={handleDeleteCancel}
-  title="Terminate Employee"
-  size="md"
->
-  <div className="p-6 space-y-4">
-    <div className="flex items-center space-x-3">
-      <div className="flex-shrink-0">
-        <ExclamationTriangleIcon className="h-6 w-6 text-red-600" />
-      </div>
-      <div>
-        <h3 className="text-lg font-medium text-gray-900">
-          Terminate {employee.firstName} {employee.lastName}?
-        </h3>
-        <p className="text-sm text-gray-500 mt-1">
-          This action will set the employee's status to terminated and deactivate their user account.
-          This action can be reversed by updating the employee's status.
-        </p>
-      </div>
+      </Modal>
     </div>
-
-    <Alert variant="warning">
-      <strong>Warning:</strong> Make sure to reassign any subordinates before terminating this employee.
-    </Alert>
-
-    <div className="flex justify-end space-x-3 pt-4">
-      <button
-        type="button"
-        onClick={handleDeleteCancel}
-        className="btn-outline"
-      >
-        Cancel
-      </button>
-      <button
-        onClick={handleDeleteConfirm}
-        disabled={deleteMutation.isLoading}
-        className="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md text-white bg-red-600 hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500 disabled:opacity-50 transition-colors"
-      >
-        {deleteMutation.isLoading && (
-          <LoadingSpinner size="sm" className="mr-2" />
-        )}
-        Terminate Employee
-      </button>
-    </div>
-  </div>
-</Modal>
-</div>
-);
+  );
 };
 
 export default EmployeeDetail;

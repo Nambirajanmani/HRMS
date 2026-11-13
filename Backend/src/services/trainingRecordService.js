@@ -48,9 +48,9 @@ export const getTrainingRecords = async ({ userRole, userId, page = 1, limit = 1
   
   if (search) {
     where.OR = [
-      { program: { name: { contains: search, mode: 'insensitive' } } },
-      { employee: { firstName: { contains: search, mode: 'insensitive' } } },
-      { employee: { lastName: { contains: search, mode: 'insensitive' } } }
+      { program: { name: { contains: search } } },
+      { employee: { firstName: { contains: search } } },
+      { employee: { lastName: { contains: search } } }
     ];
   }
 

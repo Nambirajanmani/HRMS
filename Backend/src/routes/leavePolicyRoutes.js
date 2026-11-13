@@ -1,7 +1,7 @@
 // src/routes/leavePolicyRoutes.js - Updated to match database schema
 import express from 'express';
 import { z } from 'zod';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { authenticate, requirePermission } from '../middleware/auth.js';
 import { validate } from '../middleware/validation.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { ValidationError, AppError } from '../utils/errors.js';
@@ -33,7 +33,7 @@ const isEmpty = (str) => {
 const createPolicySchema = z.object({
   body: z.object({
     name: z.string().min(1, 'Name is required').max(100, 'Name too long'),
-    leaveType: z.enum(['ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'EMERGENCY', 'UNPAID', 'SABBATICAL']), // Updated to match schema
+    leaveType: z.enum(['CASUAL', 'ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'EMERGENCY', 'UNPAID', 'SABBATICAL']), // Updated to match schema
     daysAllowed: z.number().min(0, 'Days allowed must be non-negative').max(365, 'Days allowed cannot exceed 365'), // Updated field name
     carryForward: z.boolean().default(false), // Updated field name
     maxCarryForward: z.number().min(0, 'Max carry forward must be non-negative').max(365, 'Max carry forward cannot exceed 365').optional(), // Updated field name
@@ -52,7 +52,7 @@ const createPolicySchema = z.object({
 const updatePolicySchema = z.object({
   body: z.object({
     name: z.string().min(1, 'Name is required').max(100, 'Name too long').optional(),
-    leaveType: z.enum(['ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'EMERGENCY', 'UNPAID', 'SABBATICAL']).optional(), // Updated to match schema
+    leaveType: z.enum(['CASUAL', 'ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'EMERGENCY', 'UNPAID', 'SABBATICAL']).optional(), // Updated to match schema
     daysAllowed: z.number().min(0, 'Days allowed must be non-negative').max(365, 'Days allowed cannot exceed 365').optional(), // Updated field name
     carryForward: z.boolean().optional(), // Updated field name
     maxCarryForward: z.number().min(0, 'Max carry forward must be non-negative').max(365, 'Max carry forward cannot exceed 365').optional(), // Updated field name
@@ -72,7 +72,7 @@ const idSchema = z.object({
 router.get(
   '/',
   authenticate,
-  authorize('ADMIN', 'HR', 'MANAGER', 'EMPLOYEE'),
+  requirePermission('leave.policies.view'),
   async (req, res, next) => {
     try {
       const rawQuery = req.query || {};
@@ -82,7 +82,7 @@ router.get(
       const limit = safeParseInt(rawQuery.limit, 10, 1, 100);
       
       // Process leave type filter - Updated to match schema
-      const validLeaveTypes = ['ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'EMERGENCY', 'UNPAID', 'SABBATICAL'];
+      const validLeaveTypes = ['CASUAL', 'ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'EMERGENCY', 'UNPAID', 'SABBATICAL'];
       let leaveType = null;
       if (!isEmpty(rawQuery.leaveType)) {
         const type = rawQuery.leaveType.trim().toUpperCase();
@@ -207,7 +207,7 @@ router.get(
 router.get(
   '/:id',
   authenticate,
-  authorize('ADMIN', 'HR', 'MANAGER', 'EMPLOYEE'),
+  requirePermission('leave.policies.view'),
   validate(idSchema),
   async (req, res, next) => {
     try {
@@ -278,7 +278,7 @@ router.get(
 router.post(
   '/',
   authenticate,
-  authorize('ADMIN', 'HR'),
+  requirePermission('leave.policies.manage'),
   validate(createPolicySchema),
   async (req, res, next) => {
     try {
@@ -289,7 +289,6 @@ router.post(
         where: { 
           name: {
             equals: policyData.name.trim(),
-            mode: 'insensitive'
           }
         },
       });
@@ -351,7 +350,7 @@ router.post(
 router.put(
   '/:id',
   authenticate,
-  authorize('ADMIN', 'HR'),
+  requirePermission('leave.policies.manage'),
   validate(idSchema.merge(updatePolicySchema)),
   async (req, res, next) => {
     try {
@@ -381,7 +380,6 @@ router.put(
             id: { not: id },
             name: {
               equals: updateData.name.trim(),
-              mode: 'insensitive'
             }
           },
         });
@@ -456,7 +454,7 @@ router.put(
 router.delete(
   '/:id',
   authenticate,
-  authorize('ADMIN', 'HR'),
+  requirePermission('leave.policies.manage'),
   validate(idSchema),
   async (req, res, next) => {
     try {
@@ -527,7 +525,7 @@ router.delete(
 router.get(
   '/active',
   authenticate,
-  authorize('ADMIN', 'HR', 'MANAGER', 'EMPLOYEE'),
+  requirePermission('leave.policies.view'),
   async (req, res, next) => {
     try {
       const policies = await prisma.leavePolicy.findMany({
@@ -574,7 +572,7 @@ router.get(
 router.get(
   '/:id/usage-stats',
   authenticate,
-  authorize('ADMIN', 'HR', 'MANAGER'),
+  requirePermission('leave.view'),
   validate(idSchema),
   async (req, res, next) => {
     try {

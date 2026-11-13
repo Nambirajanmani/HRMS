@@ -4,6 +4,9 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -14,6 +17,16 @@ import errorHandler from './middleware/errorHandler.js';
 import { auditMiddleware } from './middleware/auditMiddleware.js';
 import { debugRoutes, logRegisteredRoutes } from './middleware/debugRoutes.js';
 import schedulerService from './utils/scheduler.js';
+// Admin portal routes are imported normally so a broken file fails loudly at startup
+import settingRoutes from './routes/settingRoutes.js';
+import holidayRoutes from './routes/holidayRoutes.js';
+import userRoutes from './routes/userRoutes.js';
+import payrollRoutes from './routes/payrollRoutes.js';
+import reportRoutes from './routes/reportRoutes.js';
+import dashboardRoutes from './routes/dashboardRoutes.js';
+import auditLogRoutes from './routes/auditLogRoutes.js';
+import notificationRoutes from './routes/notificationRoutes.js';
+import searchRoutes from './routes/searchRoutes.js';
 
 // Import route files dynamically with guards so missing/invalid modules don't crash startup
 let authRoutes = null;
@@ -25,7 +38,6 @@ let leaveBalanceRoutes = null;
 let timeRoutes = null;
 let attendanceRoutes = null;
 let positionRoutes = null;
-let reportRoutes = null;
 
 try {
   authRoutes = (await import('./routes/authRoutes.js')).default;
@@ -81,11 +93,6 @@ try {
   logger.warn('Could not load positionRoutes', { error: err?.message || err });
 }
 
-try {
-  reportRoutes = (await import('./routes/reportRoutes.js')).default;
-} catch (err) {
-  logger.warn('Could not load reportRoutes', { error: err?.message || err });
-}
 
 // Helper to fetch environment variables
 const getEnvVariable = (key, defaultValue) => {
@@ -129,8 +136,14 @@ app.use(
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        styleSrc: ["'self'", "'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
         scriptSrc: ["'self'"],
+        imgSrc: ["'self'", 'data:', 'blob:', 'https:'], // company logo may be an external https URL
+        connectSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'self'"],
+        upgradeInsecureRequests: null, // office LAN may run on plain http
       },
     },
   })
@@ -179,10 +192,14 @@ if (timeRoutes) app.use('/api/employees', timeRoutes);
 if (departmentRoutes) app.use('/api/departments', departmentRoutes);
 if (attendanceRoutes) app.use('/api/attendance', attendanceRoutes);
 if (leaveRoutes) app.use('/api/leave', leaveRoutes);
-// app.use('/api/users', userRoutes);
+app.use('/api/users', userRoutes);
 if (positionRoutes) app.use('/api/positions', positionRoutes);
-if (reportRoutes) app.use('/api/reports', reportRoutes);
-// app.use('/api/payroll', payrollRoutes);
+app.use('/api/reports', reportRoutes);
+app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/audit-logs', auditLogRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/search', searchRoutes);
+app.use('/api/payroll', payrollRoutes);
 // app.use('/api/documents', documentRoutes);
 if (leavePolicyRoutes) app.use('/api/leave-policies', leavePolicyRoutes);
 if (leaveBalanceRoutes) app.use('/api/leave-balances', leaveBalanceRoutes);
@@ -196,16 +213,16 @@ if (leaveBalanceRoutes) app.use('/api/leave-balances', leaveBalanceRoutes);
 // app.use('/api/training-programs', trainingProgramRoutes);
 // app.use('/api/training-records', trainingRecordRoutes);
 // app.use('/api/disciplinary-actions', disciplinaryActionRoutes);
-// app.use('/api/settings', settingRoutes);
+app.use('/api/settings', settingRoutes);
+app.use('/api/holidays', holidayRoutes);
 
 // === Health Check ===
 app.get('/api/health', async (req, res) => {
   try {
-    // Temporarily comment out database check to allow server to start
-    // await prisma.$queryRaw`SELECT 1`;
+    await prisma.$queryRaw`SELECT 1`; // a monitor gets 503 when the database is unreachable
     res.status(200).json({
       status: 'OK',
-      database: 'Not Checked',
+      database: 'Connected',
       timestamp: new Date().toISOString(),
       environment: getEnvVariable('NODE_ENV', 'development'),
     });
@@ -214,10 +231,27 @@ app.get('/api/health', async (req, res) => {
     res.status(503).json({
       status: 'Service Unavailable',
       database: 'Disconnected',
-      error: error.message,
     });
   }
 });
+
+// === Built frontend (production: one process serves both the API and the screens) ===
+// FRONTEND_DIST defaults to ../Frontend/dist; only used when NODE_ENV=production or SERVE_FRONTEND=true.
+{
+  const dist = path.resolve(process.env.FRONTEND_DIST || path.join(path.dirname(fileURLToPath(import.meta.url)), '../../Frontend/dist'));
+  const serve = getEnvVariable('NODE_ENV', 'development') === 'production' || process.env.SERVE_FRONTEND === 'true';
+  if (serve && fs.existsSync(path.join(dist, 'index.html'))) {
+    app.use(express.static(dist, { index: false, maxAge: '7d', setHeaders: (res, file) => { if (file.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache'); } }));
+    // Any non-API page (e.g. /employees/123 after a refresh) gets the app shell
+    app.get(/^\/(?!api\/).*/, (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(dist, 'index.html'));
+    });
+    logger.info(`Serving frontend from ${dist}`);
+  } else if (serve) {
+    logger.warn(`Frontend build not found at ${dist}; run "npm run build" in Frontend`);
+  }
+}
 
 // === 404 Handler ===
 app.use('/api/*', (req, res) => {

@@ -22,8 +22,8 @@ export const getTrainingPrograms = async ({ userRole, page = 1, limit = 10, isAc
   if (isActive !== undefined) where.isActive = isActive;
   if (search) {
     where.OR = [
-      { name: { contains: search, mode: 'insensitive' } },
-      { description: { contains: search, mode: 'insensitive' } }
+      { name: { contains: search } },
+      { description: { contains: search } }
     ];
   }
 
@@ -100,7 +100,7 @@ export const createTrainingProgram = async ({ data, userRole, req }) => {
   try {
     // Check if program name already exists
     const existingProgram = await prisma.trainingProgram.findFirst({
-      where: { name: { equals: validatedData.name, mode: 'insensitive' } }
+      where: { name: { equals: validatedData.name } }
     });
     
     if (existingProgram) {
@@ -138,7 +138,7 @@ export const updateTrainingProgram = async ({ id, data, userRole, req }) => {
     if (validatedData.name && validatedData.name !== existingProgram.name) {
       const nameConflict = await prisma.trainingProgram.findFirst({
         where: { 
-          name: { equals: validatedData.name, mode: 'insensitive' },
+          name: { equals: validatedData.name },
           NOT: { id }
         }
       });

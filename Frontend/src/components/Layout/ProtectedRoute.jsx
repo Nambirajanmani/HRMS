@@ -16,7 +16,8 @@ const ProtectedRoute = ({ children, requiredRoles = [] }) => {
 
   if (!user) {
     // Redirect to login page with return url
-    return <Navigate to="/login" state={{ from: location }} replace />
+    const loginPath = location.pathname.startsWith('/user') ? '/login' : '/admin/login'
+    return <Navigate to={loginPath} state={{ from: location }} replace />
   }
 
   if (requiredRoles.length > 0 && !hasPermission(requiredRoles)) {

@@ -152,9 +152,9 @@ router.get('/', async (req, res, next) => {
     // Add search functionality
     if (search) {
       where.OR = [
-        { title: { contains: search, mode: 'insensitive' } },
-        { description: { contains: search, mode: 'insensitive' } },
-        { location: { contains: search, mode: 'insensitive' } },
+        { title: { contains: search } },
+        { description: { contains: search } },
+        { location: { contains: search } },
       ];
     }
     

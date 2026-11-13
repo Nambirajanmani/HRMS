@@ -1,476 +1,722 @@
-import { PrismaClient } from '@prisma/client';
+// src/services/employeeService.js
+//
+// Employee management for the Admin portal. Routes enforce permissions; this layer enforces
+// business rules and writes the audit trail.
+//
+// Lifecycle:
+//   create (login locked) -> approve login -> working (ACTIVE / PROBATION / ON_LEAVE)
+//   working -> deactivate (INACTIVE, login off) -> reactivate
+//   working -> exit (TERMINATED, last working day + reason, login off)
+//   permanent delete only when the employee has no history at all
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import { AppError, NotFoundError, ValidationError } from '../utils/errors.js';
+import { z } from 'zod';
+import prisma from '../config/prisma.js';
+import { NotFoundError, ValidationError } from '../utils/errors.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
+import { getSettings } from './settingsStore.js';
 import logger from '../utils/logger.js';
+import { like } from '../utils/dbText.js';
 
-const prisma = new PrismaClient();
+export const WORKING_STATUSES = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
+const EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN', 'CONSULTANT'];
 
-// Utility functions for employee service
-const validateEmployeeData = async (data, isUpdate = false) => {
-  const { employeeId, email, departmentId, positionId, managerId } = data;
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
 
-  // Note: Employee ID uniqueness is not enforced to allow flexibility
-  // If uniqueness is needed, uncomment the check below
-  /*
-  if (!isUpdate && employeeId) {
-    const existingEmployee = await prisma.employee.findUnique({
-      where: { employeeId }
-    });
-    if (existingEmployee) {
-      throw new ValidationError('Employee ID already exists', null, 'DUPLICATE_EMPLOYEE_ID');
-    }
+const blankToUndef = (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v);
+const optText = (max, label) => z.preprocess(blankToUndef, z.string().trim().max(max, `${label} is too long`).optional());
+const optId = (label) => z.preprocess(
+  (v) => (v === '' ? null : v),
+  z.string().uuid(`Invalid ${label}`).nullable().optional()
+);
+const phoneCore = (label) => z.string().trim()
+  .regex(/^\+?[\d\s\-()]{7,20}$/, `${label} must be a valid phone number`)
+  .refine((v) => v.replace(/\D/g, '').length >= 7, `${label} must have at least 7 digits`);
+const phone = (label) => z.preprocess(blankToUndef, phoneCore(label).optional());
+const ymd = (label) => z.string({ required_error: `${label} is required` })
+  .regex(/^\d{4}-\d{2}-\d{2}/, `${label} must be a date (YYYY-MM-DD)`)
+  .refine((v) => { const d = new Date(`${v.slice(0, 10)}T00:00:00.000Z`); return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(v.slice(0, 10)); }, `${label} is not a valid date`) // rejects 2025-02-30, which JS would roll over to March
+  .transform((v) => new Date(`${v.slice(0, 10)}T00:00:00.000Z`));
+
+const baseFields = {
+  firstName: z.string({ required_error: 'First name is required' }).trim().min(1, 'First name is required').max(50),
+  lastName: z.string({ required_error: 'Last name is required' }).trim().min(1, 'Last name is required').max(50),
+  middleName: optText(50, 'Middle name'),
+  email: z.string({ required_error: 'Email is required' }).trim().toLowerCase().email('Invalid email address'),
+  phone: phone('Phone'),
+  dateOfBirth: z.preprocess(blankToUndef, ymd('Date of birth').optional()),
+  gender: z.preprocess(blankToUndef, z.enum(['MALE', 'FEMALE', 'OTHER']).optional()),
+  maritalStatus: z.preprocess(blankToUndef, z.enum(['SINGLE', 'MARRIED', 'DIVORCED', 'WIDOWED']).optional()),
+  nationality: optText(50, 'Nationality'),
+  address: optText(500, 'Address'),
+  city: optText(100, 'City'),
+  state: optText(100, 'State'),
+  country: optText(100, 'Country'),
+  zipCode: optText(20, 'ZIP code'),
+  emergencyContactName: optText(100, 'Emergency contact name'),
+  emergencyContactPhone: phone('Emergency contact phone'),
+  emergencyContactRelation: optText(50, 'Emergency contact relation'),
+  departmentId: optId('department'),
+  positionId: optId('designation'),
+  managerId: optId('manager'),
+  hireDate: ymd('Joining date'),
+  probationEndDate: z.preprocess(blankToUndef, ymd('Probation end date').optional()),
+  employmentType: z.enum(EMPLOYMENT_TYPES).default('FULL_TIME'),
+  // Only "working" statuses here; INACTIVE / TERMINATED go through deactivate / exit
+  employmentStatus: z.enum(WORKING_STATUSES).default('ACTIVE'),
+  baseSalary: z.preprocess(
+    (v) => (v === '' || v === null ? undefined : typeof v === 'string' ? Number(v) : v),
+    z.number({ invalid_type_error: 'Salary must be a number' }).min(0, 'Salary cannot be negative').optional()
+  ),
+  bio: optText(1000, 'Bio'),
+};
+
+const createSchema = z.object(baseFields);
+const updateSchema = z.object(baseFields).partial().extend({
+  // Nullable on update so fields can be cleared
+  middleName: z.preprocess((v) => (v === '' ? null : v), z.string().trim().max(50).nullable().optional()),
+  phone: z.preprocess((v) => (v === '' ? null : v), phoneCore('Phone').nullable().optional()),
+});
+
+const parse = (schema, data) => {
+  const result = schema.safeParse(data ?? {});
+  if (!result.success) {
+    const errors = result.error.errors.map((e) => ({ field: e.path.join('.'), message: e.message }));
+    throw new ValidationError(errors[0]?.message || 'Invalid input', errors, 'VALIDATION_FAILED');
   }
-  */
+  return result.data;
+};
 
-  // Check for existing email (only for create or if email is being changed)
-  if (email) {
-    const existingEmail = await prisma.employee.findUnique({
-      where: { email }
-    });
-    if (existingEmail && (!isUpdate || existingEmail.id !== data.id)) {
-      throw new ValidationError('Email already exists', null, 'DUPLICATE_EMAIL');
-    }
+const today = () => {
+  const d = new Date();
+  return new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+};
+
+const assertDates = ({ dateOfBirth, hireDate, probationEndDate }) => {
+  const now = today();
+  if (dateOfBirth) {
+    const age = (now - dateOfBirth) / (365.25 * 24 * 3600 * 1000);
+    if (age < 14 || age > 100) throw new ValidationError('Date of birth gives an unrealistic age', null, 'INVALID_DOB');
   }
+  if (hireDate) {
+    const maxFuture = new Date(now); maxFuture.setUTCFullYear(maxFuture.getUTCFullYear() + 1);
+    if (hireDate > maxFuture) throw new ValidationError('Joining date cannot be more than a year ahead', null, 'INVALID_HIRE_DATE');
+    if (dateOfBirth && hireDate <= dateOfBirth) throw new ValidationError('Joining date must be after date of birth', null, 'INVALID_HIRE_DATE');
+  }
+  if (probationEndDate && hireDate && probationEndDate < hireDate) {
+    throw new ValidationError('Probation end must be after the joining date', null, 'INVALID_PROBATION');
+  }
+};
 
-  // Validate department exists if provided
+// ---------------------------------------------------------------------------
+// Reference checks
+// ---------------------------------------------------------------------------
+
+const assertReferences = async ({ departmentId, positionId, managerId }, selfId = null) => {
   if (departmentId) {
-    const department = await prisma.department.findUnique({
-      where: { id: departmentId, isActive: true },
-    });
-    if (!department) {
-      throw new ValidationError('Department not found or inactive', null, 'DEPARTMENT_NOT_FOUND');
-    }
+    const d = await prisma.department.findFirst({ where: { id: departmentId, isActive: true }, select: { id: true } });
+    if (!d) throw new ValidationError('Department not found or inactive', null, 'DEPARTMENT_NOT_FOUND');
   }
-
-  // Validate position exists if provided
   if (positionId) {
-    const position = await prisma.position.findUnique({
-      where: { id: positionId, isActive: true },
-    });
-    if (!position) {
-      throw new ValidationError('Position not found or inactive', null, 'POSITION_NOT_FOUND');
-    }
+    const p = await prisma.position.findFirst({ where: { id: positionId, isActive: true }, select: { id: true } });
+    if (!p) throw new ValidationError('Designation not found or inactive', null, 'POSITION_NOT_FOUND');
   }
-
-  // Validate manager exists if provided
   if (managerId) {
-    const manager = await prisma.employee.findUnique({
-      where: { id: managerId, employmentStatus: 'ACTIVE' },
+    if (managerId === selfId) throw new ValidationError('An employee cannot be their own manager', null, 'INVALID_MANAGER');
+    const m = await prisma.employee.findFirst({
+      where: { id: managerId, employmentStatus: { in: WORKING_STATUSES } }, select: { id: true },
     });
-    if (!manager) {
-      throw new ValidationError('Manager not found or inactive', null, 'MANAGER_NOT_FOUND');
+    if (!m) throw new ValidationError('Manager must be a current employee', null, 'MANAGER_NOT_FOUND');
+    // Walk up the chain: the new manager must not report (directly or indirectly) to this employee
+    if (selfId) {
+      let current = managerId;
+      for (let i = 0; current && i < 50; i += 1) {
+        const row = await prisma.employee.findUnique({ where: { id: current }, select: { managerId: true } });
+        if (row?.managerId === selfId) {
+          throw new ValidationError('That manager reports to this employee (circular reporting line)', null, 'CIRCULAR_MANAGER');
+        }
+        current = row?.managerId;
+      }
     }
   }
 };
 
-const buildEmployeeFilters = (user, filters = {}) => {
-  const { search, departmentId, employmentStatus, employmentType } = filters;
-  
-  const where = {
-    AND: [
-      search ? {
-        OR: [
-          { firstName: { contains: search, mode: 'insensitive' } },
-          { lastName: { contains: search, mode: 'insensitive' } },
-          { email: { contains: search, mode: 'insensitive' } },
-          { employeeId: { contains: search, mode: 'insensitive' } },
-        ]
-      } : {},
-      departmentId ? { departmentId } : {},
-      employmentStatus ? { employmentStatus } : {},
-      employmentType ? { employmentType } : {},
-    ],
-  };
-
-  // Apply role-based filtering for managers
-  const userRole = user.role.toUpperCase();
-  if (userRole === 'MANAGER' && user.employee) {
-    where.AND.push({
-      OR: [
-        { managerId: user.employee.id }, // Subordinates
-        { id: user.employee.id }         // Self
-      ]
-    });
+const assertUniqueEmail = async (email, selfId = null, selfUserId = null) => {
+  const emp = await prisma.employee.findFirst({ where: { email, ...(selfId && { id: { not: selfId } }) }, select: { employeeId: true } });
+  if (emp) throw new ValidationError(`Email is already used by employee ${emp.employeeId}`, null, 'DUPLICATE_EMAIL');
+  const user = await prisma.user.findFirst({
+    where: { email, ...(selfUserId && { id: { not: selfUserId } }) },
+    select: { role: true, employee: { select: { id: true } } },
+  });
+  // A login with this email that belongs to someone else (an admin, or another employee)
+  if (user && (user.role !== 'EMPLOYEE' || (user.employee && user.employee.id !== selfId))) {
+    throw new ValidationError('Email is already used by another login account', null, 'DUPLICATE_EMAIL');
   }
+};
 
+// Same person entered twice: same name and date of birth (or same phone)
+const assertNotDuplicatePerson = async ({ firstName, lastName, dateOfBirth, phone: phoneNo }, selfId = null) => {
+  const candidates = await prisma.employee.findMany({
+    where: {
+      ...(selfId && { id: { not: selfId } }),
+      OR: [
+        ...(dateOfBirth ? [{ dateOfBirth }] : []),
+        ...(phoneNo ? [{ phone: phoneNo }] : []),
+      ],
+    },
+    select: { employeeId: true, firstName: true, lastName: true, phone: true, dateOfBirth: true },
+  });
+  const name = `${firstName} ${lastName}`.toLowerCase();
+  const sameName = (c) => `${c.firstName} ${c.lastName}`.toLowerCase() === name;
+  const match = candidates.find((c) => sameName(c) && (
+    (dateOfBirth && c.dateOfBirth?.getTime() === dateOfBirth.getTime()) || (phoneNo && c.phone === phoneNo)
+  ));
+  if (match) {
+    throw new ValidationError(
+      `Looks like a duplicate of ${match.employeeId} (${match.firstName} ${match.lastName}). Tick "This is a different person" to save anyway.`,
+      null, 'POSSIBLE_DUPLICATE'
+    );
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Employee ID: prefix + zero-padded counter (Settings > Company). Never reused.
+// ---------------------------------------------------------------------------
+
+const SEQUENCE_KEY = 'sequence.employeeId';
+
+// Must run inside the transaction (tx). Settings are read beforehand by the caller: querying through
+// the global client while a SQLite transaction is open can block until the transaction times out.
+const ID_SETTINGS = ['company.employeeIdPrefix', 'company.employeeIdPadding'];
+const nextEmployeeId = async (tx, s) => {
+  const prefix = s['company.employeeIdPrefix'];
+  const padding = s['company.employeeIdPadding'];
+
+  const row = await tx.setting.findUnique({ where: { key: SEQUENCE_KEY } });
+  const last = row ? Number(row.value) || 0 : 0;
+
+  // Also respect IDs created before the counter existed, so nothing collides
+  const existing = await tx.employee.findMany({ where: { employeeId: { startsWith: prefix } }, select: { employeeId: true } });
+  const maxExisting = existing.reduce((max, e) => {
+    const suffix = e.employeeId.slice(prefix.length);
+    return /^\d+$/.test(suffix) ? Math.max(max, Number(suffix)) : max;
+  }, 0);
+
+  const next = Math.max(last, maxExisting) + 1;
+  await tx.setting.upsert({
+    where: { key: SEQUENCE_KEY },
+    update: { value: String(next) },
+    create: { key: SEQUENCE_KEY, value: String(next), category: 'system', description: 'Last issued employee number' },
+  });
+  return `${prefix}${String(next).padStart(padding, '0')}`;
+};
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+const listInclude = {
+  department: { select: { id: true, name: true } },
+  position: { select: { id: true, title: true, level: true } },
+  manager: { select: { id: true, firstName: true, lastName: true } },
+  user: { select: { id: true, email: true, role: true, isActive: true, lockedUntil: true } },
+};
+
+export const buildListWhere = ({ search, departmentId, positionId, employmentStatus, employmentType, hireDateFrom, hireDateTo }) => {
+  const where = {};
+  if (departmentId) where.departmentId = departmentId;
+  if (positionId) where.positionId = positionId;
+  if (employmentType) where.employmentType = employmentType;
+  if (employmentStatus === 'WORKING') where.employmentStatus = { in: WORKING_STATUSES };
+  else if (employmentStatus) where.employmentStatus = employmentStatus;
+  if (hireDateFrom || hireDateTo) {
+    where.hireDate = {
+      ...(hireDateFrom && { gte: new Date(`${hireDateFrom}T00:00:00.000Z`) }),
+      ...(hireDateTo && { lte: new Date(`${hireDateTo}T23:59:59.999Z`) }),
+    };
+  }
+  if (search) {
+    where.OR = [
+      { firstName: like(search) },
+      { lastName: like(search) },
+      { email: like(search) },
+      { employeeId: like(search) },
+      { phone: like(search) },
+    ];
+  }
   return where;
 };
 
-const formatEmployeeData = (data) => {
-  const formattedData = { ...data };
-
-  // Convert date strings to Date objects with validation
-  if (data.dateOfBirth) {
-    const dateOfBirth = new Date(data.dateOfBirth);
-    if (isNaN(dateOfBirth.getTime())) {
-      throw new ValidationError(`Invalid date format for dateOfBirth: ${data.dateOfBirth}`, null, 'INVALID_DATE_FORMAT');
-    }
-    formattedData.dateOfBirth = dateOfBirth;
-  }
-  if (data.hireDate) {
-    const hireDate = new Date(data.hireDate);
-    if (isNaN(hireDate.getTime())) {
-      throw new ValidationError(`Invalid date format for hireDate: ${data.hireDate}`, null, 'INVALID_DATE_FORMAT');
-    }
-    formattedData.hireDate = hireDate;
-  }
-  if (data.probationEndDate) {
-    const probationEndDate = new Date(data.probationEndDate);
-    if (isNaN(probationEndDate.getTime())) {
-      throw new ValidationError(`Invalid date format for probationEndDate: ${data.probationEndDate}`, null, 'INVALID_DATE_FORMAT');
-    }
-    formattedData.probationEndDate = probationEndDate;
-  }
-  if (data.terminationDate) {
-    const terminationDate = new Date(data.terminationDate);
-    if (isNaN(terminationDate.getTime())) {
-      throw new ValidationError(`Invalid date format for terminationDate: ${data.terminationDate}`, null, 'INVALID_DATE_FORMAT');
-    }
-    formattedData.terminationDate = terminationDate;
-  }
-
-  return formattedData;
-};
-
-// Employee service functions
-const getAllEmployees = async ({ page, limit, search, departmentId, employmentStatus, employmentType, user }) => {
-  try {
-    const skip = (page - 1) * limit;
-    const where = buildEmployeeFilters(user, { search, departmentId, employmentStatus, employmentType });
-
-    const [employees, total] = await Promise.all([
-      prisma.employee.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: { firstName: 'asc' },
-        include: {
-          department: {
-            select: { id: true, name: true },
-          },
-          position: {
-            select: { id: true, title: true, level: true },
-          },
-          manager: {
-            select: { id: true, firstName: true, lastName: true },
-          },
-          user: {
-            select: { id: true, email: true, role: true, isActive: true },
-          },
-        },
-      }),
-      prisma.employee.count({ where }),
-    ]);
-
-    return {
-      employees,
-      pagination: {
-        page,
-        limit,
-        total,
-        pages: Math.ceil(total / limit)
-      }
-    };
-  } catch (error) {
-    logger.error('Error in getAllEmployees service', { error: error.message });
-    throw new AppError('Failed to fetch employees', 500, null, 'SERVER_ERROR');
-  }
-};
-
-const getEmployee = async (id, user) => {
-  try {
-    // Build access control query
-    let where = { id };
-    
-    // Apply role-based access control
-    const userRole = user.role.toUpperCase();
-    if (userRole === 'MANAGER' && user.employee) {
-      const managerCheck = await prisma.employee.findFirst({
-        where: {
-          id,
-          OR: [
-            { managerId: user.employee.id }, // Subordinate
-            { id: user.employee.id }         // Self
-          ]
-        }
-      });
-      
-      if (!managerCheck) {
-        throw new NotFoundError('Employee not found or unauthorized');
-      }
-    } else if (userRole === 'EMPLOYEE' && user.employee) {
-      // Employees can only view their own profile
-      if (id !== user.employee.id) {
-        throw new NotFoundError('Employee not found or unauthorized');
-      }
-    }
-
-    const employee = await prisma.employee.findUnique({
+export const listEmployees = async ({ page = 1, limit = 10, ...filters }) => {
+  const where = buildListWhere(filters);
+  const [employees, total] = await Promise.all([
+    prisma.employee.findMany({
       where,
-      include: {
-        department: {
-          select: { 
-            id: true, 
-            name: true,
-            manager: { select: { id: true, firstName: true, lastName: true } }
-          },
-        },
-        position: {
-          select: { 
-            id: true, 
-            title: true, 
-            level: true, 
-            description: true,
-            minSalary: true,
-            maxSalary: true
-          },
-        },
-        manager: {
-          select: { id: true, firstName: true, lastName: true, email: true },
-        },
-        subordinates: {
-          select: { 
-            id: true, 
-            firstName: true, 
-            lastName: true, 
-            employeeId: true,
-            position: { select: { title: true } }
-          },
-          where: { employmentStatus: 'ACTIVE' },
-        },
-        user: {
-          select: { 
-            id: true, 
-            email: true, 
-            role: true, 
-            isActive: true, 
-            lastLoginAt: true 
-          },
-        },
-        attendanceRecords: {
-          select: { 
-            id: true, 
-            date: true, 
-            status: true, 
-            checkIn: true, 
-            checkOut: true,
-            hoursWorked: true
-          },
-          orderBy: { date: 'desc' },
-          take: 10,
-        },
-        leaveRequests: {
-          select: { 
-            id: true, 
-            startDate: true, 
-            endDate: true, 
-            days: true,
-            status: true,
-            policy: { select: { name: true, leaveType: true } }
-          },
-          orderBy: { createdAt: 'desc' },
-          take: 5,
-        },
-      },
-    });
-
-    if (!employee) {
-      throw new NotFoundError('Employee not found');
-    }
-
-    return employee;
-  } catch (error) {
-    if (error instanceof NotFoundError) {
-      throw error;
-    }
-    logger.error('Error in getEmployee service', { error: error.message, employeeId: id });
-    throw new AppError('Failed to fetch employee', 500, null, 'SERVER_ERROR');
-  }
+      skip: (page - 1) * limit,
+      take: limit,
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+      include: listInclude,
+    }),
+    prisma.employee.count({ where }),
+  ]);
+  return { employees, pagination: { total, page, limit, pages: Math.ceil(total / limit) } };
 };
 
-const createEmployee = async (data, req) => {
-  try {
-    // Validate employee data
-    await validateEmployeeData(data);
+/**
+ * Full profile. `includeSalary` is decided by the route from the caller's permissions.
+ */
+export const getEmployeeProfile = async (id, { includeSalary = false } = {}) => {
+  const employee = await prisma.employee.findUnique({
+    where: { id },
+    include: {
+      ...listInclude,
+      user: { select: { id: true, email: true, role: true, isActive: true, lastLoginAt: true, lockedUntil: true, mustChangePassword: true } },
+      manager: { select: { id: true, employeeId: true, firstName: true, lastName: true, email: true } },
+      subordinates: {
+        where: { employmentStatus: { in: WORKING_STATUSES } },
+        select: { id: true, employeeId: true, firstName: true, lastName: true, position: { select: { title: true } } },
+        orderBy: { firstName: 'asc' },
+      },
+      managedDepartments: { where: { isActive: true }, select: { id: true, name: true } },
+      createdBy: { select: { email: true } },
+      updatedBy: { select: { email: true } },
+      ...(includeSalary && { salaryStructure: true }),
+    },
+  });
+  if (!employee) throw new NotFoundError('Employee not found');
 
-    const formattedData = formatEmployeeData(data);
+  const year = new Date().getFullYear();
+  const now = new Date();
+  const monthStart = new Date(Date.UTC(now.getFullYear(), now.getMonth(), 1));
+  const monthEnd = new Date(Date.UTC(now.getFullYear(), now.getMonth() + 1, 1));
 
-    // If email provided, create a linked User record with credentials
-    let credentials = null;
-    let userId = formattedData.userId || null;
-    if (formattedData.email && !userId) {
-      // Check if user email already exists
-      const existingUser = await prisma.user.findUnique({
-        where: { email: formattedData.email },
-        include: { employee: true }
+  const [attendanceByStatus, leaveBalances, recentLeave, documents, payslips] = await Promise.all([
+    prisma.attendance.groupBy({
+      by: ['status'],
+      where: { employeeId: id, date: { gte: monthStart, lt: monthEnd } },
+      _count: true,
+    }),
+    prisma.leaveBalance.findMany({
+      where: { employeeId: id, year },
+      include: { policy: { select: { name: true, leaveType: true } } },
+      orderBy: { policy: { name: 'asc' } },
+    }),
+    prisma.leaveRequest.findMany({
+      where: { employeeId: id },
+      select: { id: true, startDate: true, endDate: true, days: true, status: true, policy: { select: { name: true } } },
+      orderBy: { startDate: 'desc' },
+      take: 5,
+    }),
+    prisma.document.findMany({
+      where: { employeeId: id },
+      select: { id: true, title: true, documentType: true, fileName: true, fileSize: true, mimeType: true, expiresAt: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+    }),
+    includeSalary
+      ? prisma.payrollRecord.findMany({
+        where: { employeeId: id },
+        select: { id: true, payPeriodStart: true, netPay: true, grossPay: true, status: true },
+        orderBy: { payPeriodStart: 'desc' },
+        take: 6,
+      })
+      : Promise.resolve(undefined),
+  ]);
+
+  return {
+    ...employee,
+    attendanceSummary: {
+      month: monthStart.toISOString().slice(0, 7),
+      byStatus: Object.fromEntries(attendanceByStatus.map((a) => [a.status, a._count])),
+    },
+    leaveBalances,
+    recentLeave,
+    documents,
+    ...(includeSalary && { recentPayroll: payslips }),
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Create / update
+// ---------------------------------------------------------------------------
+
+/**
+ * Creates the employee and a locked EMPLOYEE login (unlocked later via approveEmployee).
+ * options.allowDuplicateName: admin confirmed it's a different person with the same name.
+ * options.tx: run inside an existing transaction (bulk import).
+ */
+// All create-time rules without writing anything (used by create and by the import dry run)
+export const validateNewEmployee = async (data, { allowDuplicateName = false } = {}) => {
+  const input = parse(createSchema, data);
+  assertDates(input);
+  await assertUniqueEmail(input.email);
+  await assertReferences(input);
+  if (!allowDuplicateName) await assertNotDuplicatePerson(input);
+  return input;
+};
+
+export const createEmployee = async (data, req, options = {}) => {
+  const input = await validateNewEmployee(data, options);
+
+  // Everything that is slow or uses the global client happens before the transaction opens
+  const idSettings = await getSettings(ID_SETTINGS);
+  const lockedPassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10); // unusable until approval
+
+  const employee = await prisma.$transaction(async (tx) => {
+    const employeeId = await nextEmployeeId(tx, idSettings);
+
+    // Reuse a self-registered login with the same email; otherwise create a locked one
+    const existingUser = await tx.user.findUnique({ where: { email: input.email } });
+    const user = existingUser
+      ? await tx.user.update({ where: { id: existingUser.id }, data: { isActive: false } })
+      : await tx.user.create({
+        data: {
+          email: input.email,
+          password: lockedPassword,
+          role: 'EMPLOYEE',
+          isActive: false,
+        },
       });
-      if (existingUser) {
-        if (existingUser.employee) {
-          throw new ValidationError('User already exists with this email', null, 'USER_EXISTS');
-        } else {
-          // Link to existing user without employee
-          userId = existingUser.id;
-        }
-      } else {
-        // Create new user
-        const passwordPlain = crypto.randomBytes(4).toString('hex');
-        const saltRounds = parseInt(process.env.BCRYPT_ROUNDS || '12');
-        const hashedPassword = await bcrypt.hash(passwordPlain, saltRounds);
 
-        const user = await prisma.user.create({
-          data: {
-            email: formattedData.email,
-            password: hashedPassword,
-            role: 'EMPLOYEE',
-            isActive: true
-          }
-        });
-        userId = user.id;
-        credentials = { email: formattedData.email, password: passwordPlain };
-      }
-    }
-
-    const newEmployee = await prisma.employee.create({
-      data: {
-        ...formattedData,
-        userId: userId,
-        createdById: req.user.id,
-        updatedById: req.user.id,
-      },
-      include: {
-        department: { select: { id: true, name: true } },
-        position: { select: { id: true, title: true, level: true } },
-        manager: { select: { id: true, firstName: true, lastName: true } },
-      },
+    return tx.employee.create({
+      data: { ...input, employeeId, userId: user.id, createdById: req.user.id, updatedById: req.user.id },
+      include: listInclude,
     });
+  });
 
-    await createAuditLog(req.user.id, 'CREATE', 'employees', newEmployee.id, null, newEmployee, req);
-    
-    logger.info('Employee created in service', { employeeId: newEmployee.id });
-    
-    // return credentials to admin (only when created)
-    if (credentials) {
-      return { employee: newEmployee, credentials };
-    }
-    return { employee: newEmployee };
-  } catch (error) {
-    if (error instanceof ValidationError) {
-      throw error;
-    }
-    logger.error('Error in createEmployee service', { error: error.message });
-    throw new AppError('Failed to create employee', 500, null, 'SERVER_ERROR');
-  }
+  await createAuditLog(req.user.id, 'CREATE', 'employees', employee.id, null, employee, req);
+  logger.info('Employee created', { employeeId: employee.employeeId, by: req.user.id });
+  return employee;
 };
 
-const updateEmployee = async (id, data, req) => {
-  try {
-    const existingEmployee = await prisma.employee.findUnique({ where: { id } });
-    if (!existingEmployee) {
-      throw new NotFoundError('Employee not found');
-    }
+export const updateEmployee = async (id, data, req, { allowDuplicateName = false } = {}) => {
+  const existing = await prisma.employee.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError('Employee not found');
 
-    // Validate update data
-    await validateEmployeeData({ ...data, id }, true);
-
-    const formattedData = formatEmployeeData(data);
-
-    const updatedEmployee = await prisma.employee.update({
-      where: { id },
-      data: {
-        ...formattedData,
-        updatedById: req.user.id,
-      },
-      include: {
-        department: { select: { id: true, name: true } },
-        position: { select: { id: true, title: true, level: true } },
-        manager: { select: { id: true, firstName: true, lastName: true } },
-      },
-    });
-
-    await createAuditLog(req.user.id, 'UPDATE', 'employees', id, existingEmployee, updatedEmployee, req);
-    
-    logger.info('Employee updated in service', { employeeId: id });
-    
-    return updatedEmployee;
-  } catch (error) {
-    if (error instanceof NotFoundError || error instanceof ValidationError) {
-      throw error;
-    }
-    logger.error('Error in updateEmployee service', { error: error.message, employeeId: id });
-    throw new AppError('Failed to update employee', 500, null, 'SERVER_ERROR');
+  if (data && ('employeeId' in data) && data.employeeId !== existing.employeeId) {
+    throw new ValidationError('Employee ID cannot be changed', null, 'IMMUTABLE_EMPLOYEE_ID');
   }
+  if (['INACTIVE', 'TERMINATED'].includes(data?.employmentStatus) && data.employmentStatus !== existing.employmentStatus) {
+    throw new ValidationError('Use the Deactivate or Exit action to change this status', null, 'USE_LIFECYCLE_ACTION');
+  }
+  if (data && data.employmentStatus === existing.employmentStatus) delete data.employmentStatus;
+  const input = parse(updateSchema, data);
+
+  if (input.employmentStatus && !WORKING_STATUSES.includes(existing.employmentStatus)) {
+    throw new ValidationError('Reactivate this employee before changing their status', null, 'NOT_WORKING');
+  }
+
+  const merged = { ...existing, ...input };
+  assertDates(merged);
+  if (input.email && input.email !== existing.email) await assertUniqueEmail(input.email, id, existing.userId);
+  await assertReferences(input, id);
+  if (!allowDuplicateName && (input.firstName || input.lastName || input.dateOfBirth || input.phone)) {
+    await assertNotDuplicatePerson(merged, id);
+  }
+
+  const employee = await prisma.$transaction(async (tx) => {
+    const updated = await tx.employee.update({
+      where: { id },
+      data: { ...input, updatedById: req.user.id },
+      include: listInclude,
+    });
+    // Keep the login email in step with the employee email
+    if (input.email && existing.userId && input.email !== existing.email) {
+      await tx.user.update({ where: { id: existing.userId }, data: { email: input.email } });
+    }
+    return updated;
+  });
+
+  await createAuditLog(req.user.id, 'UPDATE', 'employees', id, existing, employee, req);
+  return employee;
 };
 
-const deleteEmployee = async (id, req) => {
-  try {
-    const existingEmployee = await prisma.employee.findUnique({
+// ---------------------------------------------------------------------------
+// Lifecycle actions
+// ---------------------------------------------------------------------------
+
+const disableLogin = async (tx, userId) => {
+  if (!userId) return;
+  await tx.user.update({ where: { id: userId }, data: { isActive: false } });
+  await tx.refreshToken.deleteMany({ where: { userId } });
+};
+
+const reasonSchema = z.object({ reason: z.string({ required_error: 'A reason is required' }).trim().min(3, 'A reason is required').max(500) });
+
+export const deactivateEmployee = async (id, body, req) => {
+  const { reason } = parse(reasonSchema, body);
+  const existing = await prisma.employee.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError('Employee not found');
+  if (!WORKING_STATUSES.includes(existing.employmentStatus)) {
+    throw new ValidationError(`Employee is already ${existing.employmentStatus.toLowerCase()}`, null, 'NOT_WORKING');
+  }
+
+  const employee = await prisma.$transaction(async (tx) => {
+    await disableLogin(tx, existing.userId);
+    return tx.employee.update({
       where: { id },
-      include: {
-        subordinates: {
-          where: { employmentStatus: 'ACTIVE' },
-          select: { id: true, firstName: true, lastName: true },
-        },
-      },
+      data: { employmentStatus: 'INACTIVE', updatedById: req.user.id },
+      include: listInclude,
     });
+  });
+  await createAuditLog(req.user.id, 'UPDATE', 'employees', id,
+    { employmentStatus: existing.employmentStatus }, { employmentStatus: 'INACTIVE', reason, loginDisabled: true }, req);
+  return employee;
+};
 
-    if (!existingEmployee) {
-      throw new NotFoundError('Employee not found');
+export const reactivateEmployee = async (id, body, req) => {
+  const { reason } = parse(reasonSchema, body);
+  const existing = await prisma.employee.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError('Employee not found');
+  if (WORKING_STATUSES.includes(existing.employmentStatus)) {
+    throw new ValidationError('Employee is already active', null, 'ALREADY_ACTIVE');
+  }
+  if (existing.departmentId) {
+    const dept = await prisma.department.findUnique({ where: { id: existing.departmentId }, select: { isActive: true, name: true } });
+    if (dept && !dept.isActive) {
+      throw new ValidationError(`Their department (${dept.name}) is inactive. Move them to an active department first.`, null, 'DEPARTMENT_INACTIVE');
     }
+  }
 
-    if (existingEmployee.employmentStatus === 'TERMINATED') {
-      throw new ValidationError('Employee is already terminated', null, 'ALREADY_TERMINATED');
+  // Login stays off: the admin re-issues it with "Approve login", which sets a new temporary password
+  const employee = await prisma.employee.update({
+    where: { id },
+    data: { employmentStatus: 'ACTIVE', terminationDate: null, terminationReason: null, updatedById: req.user.id },
+    include: listInclude,
+  });
+  await createAuditLog(req.user.id, 'UPDATE', 'employees', id,
+    { employmentStatus: existing.employmentStatus, terminationDate: existing.terminationDate },
+    { employmentStatus: 'ACTIVE', reason }, req);
+  return employee;
+};
+
+const exitSchema = z.object({
+  lastWorkingDay: ymd('Last working day'),
+  reason: z.string({ required_error: 'Exit reason is required' }).trim().min(3, 'Exit reason is required').max(500),
+  exitType: z.enum(['RESIGNATION', 'TERMINATION', 'RETIREMENT', 'END_OF_CONTRACT', 'OTHER']).default('RESIGNATION'),
+});
+
+export const exitEmployee = async (id, body, req) => {
+  const input = parse(exitSchema, body);
+  const existing = await prisma.employee.findUnique({
+    where: { id },
+    include: {
+      subordinates: { where: { employmentStatus: { in: WORKING_STATUSES } }, select: { employeeId: true, firstName: true } },
+      managedDepartments: { where: { isActive: true }, select: { id: true, name: true } },
+    },
+  });
+  if (!existing) throw new NotFoundError('Employee not found');
+  if (existing.employmentStatus === 'TERMINATED') throw new ValidationError('Employee has already exited', null, 'ALREADY_EXITED');
+  if (input.lastWorkingDay < existing.hireDate) {
+    throw new ValidationError('Last working day cannot be before the joining date', null, 'INVALID_LWD');
+  }
+  if (input.lastWorkingDay > today()) {
+    throw new ValidationError('Record the exit on or after the last working day', null, 'LWD_IN_FUTURE');
+  }
+  if (existing.subordinates.length) {
+    const names = existing.subordinates.slice(0, 5).map((s) => `${s.firstName} (${s.employeeId})`).join(', ');
+    throw new ValidationError(
+      `${existing.subordinates.length} employee(s) report to this person: ${names}. Assign them a new manager first.`,
+      null, 'HAS_SUBORDINATES'
+    );
+  }
+
+  const employee = await prisma.$transaction(async (tx) => {
+    await disableLogin(tx, existing.userId);
+    // They can no longer head a department
+    if (existing.managedDepartments.length) {
+      await tx.department.updateMany({ where: { managerId: id }, data: { managerId: null } });
     }
-
-    // Check if employee has active subordinates
-    if (existingEmployee.subordinates.length > 0) {
-      throw new ValidationError(
-        'Cannot terminate employee with active subordinates. Please reassign subordinates first.',
-        null,
-        'HAS_ACTIVE_SUBORDINATES'
-      );
-    }
-
-    // Soft delete by updating employment status
-    const terminatedEmployee = await prisma.employee.update({
+    return tx.employee.update({
       where: { id },
       data: {
         employmentStatus: 'TERMINATED',
-        terminationDate: new Date(),
+        terminationDate: input.lastWorkingDay,
+        terminationReason: `${input.exitType}: ${input.reason}`,
         updatedById: req.user.id,
       },
+      include: listInclude,
     });
+  });
 
-    // Also deactivate associated user account if exists
-    if (existingEmployee.userId) {
-      await prisma.user.update({
-        where: { id: existingEmployee.userId },
-        data: { isActive: false },
-      });
-    }
+  await createAuditLog(req.user.id, 'UPDATE', 'employees', id,
+    { employmentStatus: existing.employmentStatus },
+    {
+      employmentStatus: 'TERMINATED', exitType: input.exitType, lastWorkingDay: input.lastWorkingDay,
+      reason: input.reason, loginDisabled: true, departmentHeadCleared: existing.managedDepartments.map((d) => d.name),
+    }, req);
+  return employee;
+};
 
-    await createAuditLog(req.user.id, 'DELETE', 'employees', id, existingEmployee, terminatedEmployee, req);
-    
-    logger.info('Employee terminated in service', { employeeId: id });
-    
-    return terminatedEmployee;
-  } catch (error) {
-    if (error instanceof NotFoundError || error instanceof ValidationError) {
-      throw error;
-    }
-    logger.error('Error in deleteEmployee service', { error: error.message, employeeId: id });
-    throw new AppError('Failed to delete employee', 500, null, 'SERVER_ERROR');
+/**
+ * Permanent delete: only for records created by mistake, with no history at all.
+ */
+export const deleteEmployeePermanently = async (id, req) => {
+  const existing = await prisma.employee.findUnique({
+    where: { id },
+    include: {
+      user: { select: { id: true, role: true } },
+      _count: {
+        select: {
+          attendanceRecords: true, leaveRequests: true, leaveBalances: true, payrollRecords: true,
+          documents: true, timeEntries: true, subordinates: true, managedDepartments: true,
+          performanceReviews: true, approvedLeaveRequests: true,
+        },
+      },
+    },
+  });
+  if (!existing) throw new NotFoundError('Employee not found');
+
+  const history = Object.entries(existing._count).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`);
+  if (history.length) {
+    throw new ValidationError(
+      `This employee has history (${history.join(', ')}). Use Deactivate or Exit instead of deleting.`,
+      null, 'HAS_HISTORY'
+    );
   }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.salaryStructure.deleteMany({ where: { employeeId: id } });
+    await tx.employee.delete({ where: { id } });
+    if (existing.user?.role === 'EMPLOYEE') {
+      // Keep the login row if it is referenced by the audit trail (audit is append-only)
+      const audited = await tx.auditLog.count({ where: { userId: existing.user.id } });
+      if (audited) await disableLogin(tx, existing.user.id);
+      else await tx.user.delete({ where: { id: existing.user.id } });
+    }
+  });
+  await createAuditLog(req.user.id, 'DELETE', 'employees', id, existing, null, req);
 };
 
-// Export service functions
+// ---------------------------------------------------------------------------
+// Salary structure (Admin only: payroll.manage)
+// ---------------------------------------------------------------------------
+
+const money = (label) => z.preprocess(
+  (v) => (v === '' || v === null || v === undefined ? 0 : Number(v)),
+  z.number({ invalid_type_error: `${label} must be a number` }).min(0, `${label} cannot be negative`).max(100000000)
+);
+
+const salarySchema = z.object({
+  basic: z.preprocess((v) => Number(v), z.number({ invalid_type_error: 'Basic pay is required' }).positive('Basic pay must be more than 0').max(100000000)),
+  hra: money('HRA'),
+  conveyance: money('Conveyance'),
+  specialAllowance: money('Special allowance'),
+  otherAllowances: money('Other allowances'),
+  providentFund: money('Provident fund'),
+  professionalTax: money('Professional tax'),
+  incomeTax: money('Income tax'),
+  otherDeductions: money('Other deductions'),
+  effectiveFrom: ymd('Effective from'),
+});
+
+export const salaryTotals = (s) => {
+  const gross = s.basic + s.hra + s.conveyance + s.specialAllowance + s.otherAllowances;
+  const deductions = s.providentFund + s.professionalTax + s.incomeTax + s.otherDeductions;
+  return { gross, deductions, net: gross - deductions };
+};
+
+export const saveSalaryStructure = async (id, body, req) => {
+  const employee = await prisma.employee.findUnique({ where: { id }, include: { salaryStructure: true } });
+  if (!employee) throw new NotFoundError('Employee not found');
+  const input = parse(salarySchema, body);
+  const totals = salaryTotals(input);
+  if (totals.net < 0) throw new ValidationError('Deductions are larger than gross pay', null, 'NEGATIVE_NET');
+
+  const structure = await prisma.$transaction(async (tx) => {
+    const saved = await tx.salaryStructure.upsert({
+      where: { employeeId: id },
+      update: input,
+      create: { ...input, employeeId: id },
+    });
+    // Keep the summary field on the employee in step (monthly gross x 12)
+    await tx.employee.update({ where: { id }, data: { baseSalary: totals.gross * 12, updatedById: req.user.id } });
+    return saved;
+  });
+
+  await createAuditLog(req.user.id, employee.salaryStructure ? 'UPDATE' : 'CREATE', 'salary_structures', structure.id,
+    employee.salaryStructure, structure, req);
+  return { structure, totals };
+};
+
+// ---------------------------------------------------------------------------
+// Login approval (unchanged behaviour from earlier phases)
+// ---------------------------------------------------------------------------
+
+const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/**
+ * Activates the employee's login and issues a fresh temporary password.
+ * Calling it again on an approved employee re-issues (resets) the password.
+ */
+export const approveEmployee = async (id, req) => {
+  const employee = await prisma.employee.findUnique({ where: { id }, include: { user: true } });
+  if (!employee) throw new NotFoundError('Employee not found');
+  if (!WORKING_STATUSES.includes(employee.employmentStatus)) {
+    throw new ValidationError('Only current employees can be given a login. Reactivate them first.', null, 'NOT_WORKING');
+  }
+  if (!employee.email) throw new ValidationError('Employee has no email address to log in with', null, 'NO_EMAIL');
+
+  const passwordPlain = crypto.randomBytes(6).toString('base64url');
+  const hashedPassword = await bcrypt.hash(passwordPlain, parseInt(process.env.BCRYPT_ROUNDS || '12', 10));
+  const loginData = { password: hashedPassword, isActive: true, mustChangePassword: true, failedLoginAttempts: 0, lockedUntil: null };
+
+  let user = employee.user;
+  if (!user) {
+    const existing = await prisma.user.findUnique({ where: { email: employee.email }, include: { employee: true } });
+    if (existing?.employee && existing.employee.id !== employee.id) {
+      throw new ValidationError('Email is already used by another employee login', null, 'USER_EXISTS');
+    }
+    user = existing
+      ? await prisma.user.update({ where: { id: existing.id }, data: loginData })
+      : await prisma.user.create({ data: { email: employee.email, role: 'EMPLOYEE', ...loginData } });
+    await prisma.employee.update({ where: { id }, data: { userId: user.id, updatedById: req.user.id } });
+  } else {
+    user = await prisma.user.update({ where: { id: user.id }, data: loginData });
+  }
+
+  await prisma.refreshToken.deleteMany({ where: { userId: user.id } });
+  await createAuditLog(req.user.id, 'APPROVE', 'users', user.id,
+    { isActive: employee.user?.isActive ?? false }, { isActive: true, approvedEmployeeId: id }, req);
+
+  let emailSent = false;
+  try {
+    const { default: emailService } = await import('./emailService.js');
+    const loginUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/login`;
+    const result = await emailService.sendEmail({
+      to: employee.email,
+      subject: 'Your HRMS account has been approved',
+      html: `<p>Hi ${escapeHtml(employee.firstName)},</p>
+        <p>Your account has been approved. You can now log in to the employee portal.</p>
+        <ul><li><strong>Login:</strong> <a href="${loginUrl}">${loginUrl}</a></li>
+        <li><strong>Email:</strong> ${escapeHtml(employee.email)}</li>
+        <li><strong>Temporary password:</strong> ${escapeHtml(passwordPlain)}</li></ul>
+        <p>You will be asked to choose your own password when you first log in.</p>`,
+    });
+    emailSent = !!result?.success;
+  } catch (err) {
+    logger.warn('Failed to send approval email', { error: err.message, employeeId: id });
+  }
+
+  return {
+    user: { id: user.id, email: user.email, role: user.role, isActive: user.isActive },
+    credentials: { email: user.email, password: passwordPlain },
+    emailSent,
+  };
+};
+
+export const revokeEmployeeAccess = async (id, req) => {
+  const employee = await prisma.employee.findUnique({ where: { id } });
+  if (!employee) throw new NotFoundError('Employee not found');
+  if (!employee.userId) throw new ValidationError('Employee has no login account', null, 'NO_USER');
+  await prisma.$transaction((tx) => disableLogin(tx, employee.userId));
+  await createAuditLog(req.user.id, 'UPDATE', 'users', employee.userId, { isActive: true }, { isActive: false }, req);
+};
+
 export const employeeService = {
-  getAllEmployees,
-  getEmployee,
-  createEmployee,
-  updateEmployee,
-  deleteEmployee,
+  listEmployees, getEmployeeProfile, createEmployee, updateEmployee, deactivateEmployee,
+  reactivateEmployee, exitEmployee, deleteEmployeePermanently, saveSalaryStructure,
+  approveEmployee, revokeEmployeeAccess,
 };
-
 export default employeeService;

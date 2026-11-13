@@ -1,452 +1,327 @@
 import { useState } from 'react'
-import { useQuery } from 'react-query'
-import { 
-  MagnifyingGlassIcon, 
-  DocumentArrowDownIcon,
-  CalendarIcon 
-} from '@heroicons/react/24/outline'
-import { FaIndianRupeeSign } from 'react-icons/fa6'
-import { payrollAPI } from '../../services/api'
-import Table from '../../components/UI/Table'
-import Badge from '../../components/UI/Badge'
-import LoadingSpinner from '../../components/UI/LoadingSpinner'
+import { useQuery, useMutation, useQueryClient } from 'react-query'
+import toast from 'react-hot-toast'
+import { ArrowDownTrayIcon, ArrowLeftIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline'
+import { payrollAPI, saveBlob } from '../../services/api'
 import { useAuth } from '../../contexts/AuthContext'
-import { format } from 'date-fns'
+import Badge from '../../components/UI/Badge'
+import Modal from '../../components/UI/Modal'
+import ConfirmDialog from '../../components/UI/ConfirmDialog'
+import LoadingSpinner from '../../components/UI/LoadingSpinner'
+import Payslip from '../../components/Payroll/Payslip'
 
-// ---------------- Dummy payroll data (used when API is unavailable/empty) ----------------
-const MOCK_EMPLOYEES = [
-  { id: 'e1', employeeId: 'EMP001', firstName: 'Arun', lastName: 'Kumar', baseSalary: 65000 },
-  { id: 'e2', employeeId: 'EMP002', firstName: 'Priya', lastName: 'Sharma', baseSalary: 72000 },
-  { id: 'e3', employeeId: 'EMP003', firstName: 'Rahul', lastName: 'Verma', baseSalary: 58000 },
-  { id: 'e4', employeeId: 'EMP004', firstName: 'Divya', lastName: 'Nair', baseSalary: 81000 },
-  { id: 'e5', employeeId: 'EMP005', firstName: 'Karthik', lastName: 'Raj', baseSalary: 54000 },
-  { id: 'e6', employeeId: 'EMP006', firstName: 'Sneha', lastName: 'Iyer', baseSalary: 69000 },
-]
-const MOCK_STATUSES = ['PAID', 'PROCESSED', 'DRAFT', 'PAID', 'CANCELLED', 'PAID']
+const STATUS = { DRAFT: ['warning', 'Draft'], APPROVED: ['success', 'Approved · locked'], PAID: ['info', 'Paid'] }
+const money = (n) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const monthLabel = (y, m) => new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
+const inputClass = 'px-3 py-2 border border-gray-300 rounded-md text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500'
 
-const MOCK_PAYROLL = (() => {
-  const records = []
-  const year = 2026
-  for (let month = 0; month < 12; month++) {
-    MOCK_EMPLOYEES.forEach((emp, i) => {
-      const overtime = ((i + month) % 3) * 1500
-      const bonuses = month % 3 === 2 ? 5000 + i * 500 : 0
-      const deductions = Math.round(emp.baseSalary * 0.12) + 200
-      const lastDay = new Date(year, month + 1, 0).getDate()
-      const mm = String(month + 1).padStart(2, '0')
-      records.push({
-        id: `mock-${year}-${mm}-${emp.id}`,
-        employee: emp,
-        payPeriodStart: `${year}-${mm}-01`,
-        payPeriodEnd: `${year}-${mm}-${lastDay}`,
-        baseSalary: emp.baseSalary,
-        overtime,
-        bonuses,
-        deductions,
-        netPay: emp.baseSalary + overtime + bonuses - deductions,
-        status: MOCK_STATUSES[(i + month) % MOCK_STATUSES.length],
-      })
-    })
-  }
-  return records
-})()
-
-const getMockPayroll = ({ page = 1, limit = 10, search, status, startDate, employeeId }) => {
-  const term = (search || '').trim().toLowerCase()
-  const month = startDate ? startDate.slice(0, 7) : ''
-  let filtered = MOCK_PAYROLL.filter((r) => {
-    if (status && r.status !== status) return false
-    if (month && !r.payPeriodStart.startsWith(month)) return false
-    if (employeeId && r.employee.id !== employeeId) return false
-    if (term) {
-      const hay = `${r.employee.firstName} ${r.employee.lastName} ${r.employee.employeeId}`.toLowerCase()
-      if (!hay.includes(term)) return false
-    }
-    return true
-  })
-  filtered = filtered.sort((a, b) => b.payPeriodStart.localeCompare(a.payPeriodStart))
-  const total = filtered.length
-  const start = (page - 1) * limit
-  return {
-    data: {
-      records: filtered.slice(start, start + limit),
-      pagination: { page, limit, total, pages: Math.max(1, Math.ceil(total / limit)) },
-    },
-  }
+// Last fully completed month as YYYY-MM
+const lastCompletedMonth = () => {
+  const d = new Date()
+  return new Date(Date.UTC(d.getFullYear(), d.getMonth() - 1, 1)).toISOString().slice(0, 7)
 }
 
-const Payroll = () => {
-  const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
-  const [monthFilter, setMonthFilter] = useState('')
-  const [page, setPage] = useState(1)
-  const { user, hasPermission } = useAuth()
+const RunDetail = ({ runId, onBack }) => {
+  const { can } = useAuth()
+  const canManage = can('payroll.manage')
+  const canApprove = can('payroll.approve')
+  const queryClient = useQueryClient()
+  const [adjusting, setAdjusting] = useState(null)
+  const [payslipFor, setPayslipFor] = useState(null)
+  const [confirm, setConfirm] = useState(null) // 'approve' | 'reopen' | 'paid' | 'delete'
+  const [exporting, setExporting] = useState(null)
 
-  const { data, isLoading } = useQuery(
-    ['payroll', page, search, statusFilter, monthFilter],
-    async () => {
-      const params = {
-        page,
-        limit: 10,
-        search,
-        status: statusFilter,
-        startDate: monthFilter ? `${monthFilter}-01` : undefined,
-        employeeId: user?.role === 'EMPLOYEE' ? user.employee?.id : undefined
-      }
-      try {
-        const res = await payrollAPI.getAll(params)
-        const apiRecords = res?.data?.records || res?.data
-        if (Array.isArray(apiRecords) && apiRecords.length > 0) return res
-      } catch (err) {
-        // Payroll API not available yet - fall back to dummy data
-      }
-      // Employee users: dummy data isn't tied to their account, so show EMP001's records
-      return getMockPayroll({ ...params, employeeId: params.employeeId ? 'e1' : undefined })
-    },
-    {
-      keepPreviousData: true,
-      retry: false
-    }
-  )
+  const { data, isLoading } = useQuery(['payroll', 'run', runId], () => payrollAPI.getRun(runId))
+  const run = data?.data?.run
+  const { data: slipRes, isLoading: slipLoading } = useQuery(['payroll', 'payslip', payslipFor], () => payrollAPI.getPayslip(payslipFor), { enabled: !!payslipFor })
 
-  const records = data?.data?.records || (Array.isArray(data?.data) ? data.data : [])
-  const pagination = data?.data?.pagination
+  const refresh = () => queryClient.invalidateQueries('payroll')
+  const onError = (e) => toast.error(e?.message || 'Action failed')
+  const recalc = useMutation(() => payrollAPI.run(run.year, run.month), { onSuccess: (r) => { toast.success(r?.message || 'Recalculated'); refresh() }, onError })
+  const act = useMutation(({ kind, reason }) => (
+    kind === 'approve' ? payrollAPI.approve(runId)
+      : kind === 'reopen' ? payrollAPI.reopen(runId, reason)
+        : kind === 'paid' ? payrollAPI.markPaid(runId)
+          : payrollAPI.deleteDraft(runId)
+  ), {
+    onSuccess: (r, { kind }) => { toast.success(r?.message || 'Done'); setConfirm(null); refresh(); if (kind === 'delete') onBack() },
+    onError: (e) => { onError(e); setConfirm(null) }
+  })
+  const adjust = useMutation(({ id, payload }) => payrollAPI.adjustRecord(id, payload), {
+    onSuccess: () => { toast.success('Adjustment saved'); setAdjusting(null); refresh() }, onError
+  })
 
-  const getStatusBadge = (status) => {
-    const variants = {
-      DRAFT: 'default',
-      PROCESSED: 'info',
-      PAID: 'success',
-      CANCELLED: 'error'
-    }
-    return <Badge variant={variants[status] || 'default'}>{status}</Badge>
+  const doExport = async (type) => {
+    setExporting(type)
+    try {
+      saveBlob(await payrollAPI.exportCsv(runId, type), `payroll-${run.year}-${String(run.month).padStart(2, '0')}-${type}.csv`)
+    } catch (e) { onError(e) } finally { setExporting(null) }
   }
 
-  const formatCurrency = (amount) => {
-    return new Intl.NumberFormat('en-IN', {
-      style: 'currency',
-      currency: 'INR',
-      minimumFractionDigits: 0
-    }).format(amount)
+  if (isLoading || !run) return <div className="py-24 flex justify-center"><LoadingSpinner size="lg" /></div>
+  const [variant, label] = STATUS[run.status] || ['default', run.status]
+  const draft = run.status === 'DRAFT'
+  const blocking = run.warnings.filter((w) => w.type === 'NO_ATTENDANCE')
+  const confirmCopy = {
+    approve: [`Approve ${monthLabel(run.year, run.month)} payroll?`, `Net pay ${money(run.totalNet)} for ${run.employeeCount} employee(s). The month is locked: attendance and leave in it can no longer change, and employees can see their payslips.`, 'Approve & lock', false, false],
+    reopen: ['Reopen payroll?', 'The run goes back to draft so it can be recalculated. Payslips are hidden until it is approved again.', 'Reopen', true, true],
+    paid: ['Mark as paid?', 'Use this after the bank transfer is done. A paid payroll cannot be reopened.', 'Mark paid', false, false],
+    delete: ['Delete draft payroll?', 'The draft and its adjustments are removed. You can run the month again.', 'Delete', true, false]
   }
-
-  const handleDownloadPayslip = (recordId) => {
-    console.log('Downloading payslip for record:', recordId)
-  }
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <LoadingSpinner size="lg" />
-      </div>
-    )
-  }
+  const cc = confirm && confirmCopy[confirm]
 
   return (
     <div className="space-y-6">
-      <div className="px-1">
-        <h1 className="text-2xl font-bold text-gray-800">Payroll Management</h1>
-        <p className="mt-1 text-sm text-gray-600">
-          {hasPermission(['ADMIN', 'HR']) 
-            ? 'Manage employee payroll and salary disbursements'
-            : 'View your salary details and download payslips'
-          }
-        </p>
-      </div>
+      <button type="button" onClick={onBack} className="inline-flex items-center text-sm text-gray-600 hover:text-gray-900">
+        <ArrowLeftIcon className="h-4 w-4 mr-1" /> All payroll runs
+      </button>
 
-      {/* Summary Cards for HR/Admin */}
-      {hasPermission(['ADMIN', 'HR']) && (
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-          {/* Total Payroll Card */}
-          <div className="bg-white rounded-lg shadow p-6 border border-gray-100 hover:shadow-md transition-shadow">
-            <div className="flex items-center">
-              <div className="flex-shrink-0 bg-green-100 p-3 rounded-lg">
-                <FaIndianRupeeSign className="h-6 w-6 text-green-600" />
-              </div>
-              <div className="ml-5 w-0 flex-1">
-                <dl>
-                  <dt className="text-sm font-medium text-gray-500 truncate">
-                    Total Payroll
-                  </dt>
-                  <dd className="flex items-center text-2xl font-semibold text-gray-900">
-                    <FaIndianRupeeSign className="h-4 w-4 mr-0.5" />
-                    12,50,000
-                  </dd>
-                </dl>
-              </div>
-            </div>
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-3">
+            <h1 className="text-2xl font-bold text-gray-900">{monthLabel(run.year, run.month)}</h1>
+            <Badge variant={variant}>{label}</Badge>
           </div>
-
-          {/* This Month Card */}
-          <div className="bg-white rounded-lg shadow p-6 border border-gray-100 hover:shadow-md transition-shadow">
-            <div className="flex items-center">
-              <div className="flex-shrink-0 bg-blue-100 p-3 rounded-lg">
-                <CalendarIcon className="h-6 w-6 text-blue-600" />
-              </div>
-              <div className="ml-5 w-0 flex-1">
-                <dl>
-                  <dt className="text-sm font-medium text-gray-500 truncate">
-                    This Month
-                  </dt>
-                  <dd className="flex items-center text-2xl font-semibold text-gray-900">
-                    <FaIndianRupeeSign className="h-4 w-4 mr-0.5" />
-                    4,50,000
-                  </dd>
-                </dl>
-              </div>
-            </div>
-          </div>
-
-          {/* Pending Card */}
-          <div className="bg-white rounded-lg shadow p-6 border border-gray-100 hover:shadow-md transition-shadow">
-            <div className="flex items-center">
-              <div className="flex-shrink-0 bg-amber-100 p-3 rounded-lg">
-                <DocumentArrowDownIcon className="h-6 w-6 text-amber-600" />
-              </div>
-              <div className="ml-5 w-0 flex-1">
-                <dl>
-                  <dt className="text-sm font-medium text-gray-500 truncate">
-                    Pending
-                  </dt>
-                  <dd className="text-2xl font-semibold text-gray-900">
-                    12
-                  </dd>
-                </dl>
-              </div>
-            </div>
-          </div>
-
-          {/* Avg Salary Card */}
-          <div className="bg-white rounded-lg shadow p-6 border border-gray-100 hover:shadow-md transition-shadow">
-            <div className="flex items-center">
-              <div className="flex-shrink-0 bg-purple-100 p-3 rounded-lg">
-                <FaIndianRupeeSign className="h-6 w-6 text-purple-600" />
-              </div>
-              <div className="ml-5 w-0 flex-1">
-                <dl>
-                  <dt className="text-sm font-medium text-gray-500 truncate">
-                    Avg Salary
-                  </dt>
-                  <dd className="flex items-center text-2xl font-semibold text-gray-900">
-                    <FaIndianRupeeSign className="h-4 w-4 mr-0.5" />
-                    52,000
-                  </dd>
-                </dl>
-              </div>
-            </div>
-          </div>
+          {run.approvedAt && <p className="text-sm text-gray-600 mt-1">Approved {new Date(run.approvedAt).toLocaleString()}{run.approvedBy?.email && ` by ${run.approvedBy.email}`}</p>}
         </div>
-      )}
-
-      {/* Search and Filters */}
-      <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
-        <div className="p-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-            {/* Search Input */}
-            <div className="relative">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
-              </div>
-              <input
-                type="text"
-                placeholder="Search employees..."
-                className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </div>
-
-            {/* Status Filter */}
-            <select
-              className="block w-full pl-3 pr-10 py-2 text-base border border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-            >
-              <option value="">All Status</option>
-              <option value="DRAFT">Draft</option>
-              <option value="PROCESSED">Processed</option>
-              <option value="PAID">Paid</option>
-              <option value="CANCELLED">Cancelled</option>
-            </select>
-
-            {/* Month Filter */}
-            <input
-              type="month"
-              className="block w-full pl-3 pr-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
-              value={monthFilter}
-              onChange={(e) => setMonthFilter(e.target.value)}
-            />
-
-            {/* Clear Filters Button */}
-            <button
-              onClick={() => {
-                setSearch('')
-                setStatusFilter('')
-                setMonthFilter('')
-              }}
-              className="inline-flex items-center px-4 py-2 border border-gray-300 shadow-sm text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
-            >
-              Clear Filters
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => doExport('summary')} disabled={!!exporting} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+            <ArrowDownTrayIcon className="h-4 w-4 mr-1" /> Summary CSV
+          </button>
+          {!draft && (
+            <button type="button" onClick={() => doExport('bank')} disabled={!!exporting} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+              <ArrowDownTrayIcon className="h-4 w-4 mr-1" /> Bank file
             </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Payroll Records Table */}
-      <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
-        <div className="overflow-x-auto">
-          <Table>
-            <Table.Header>
-              <Table.Row className="bg-gray-50">
-                {hasPermission(['ADMIN', 'HR']) && (
-                  <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    Employee
-                  </Table.Head>
-                )}
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Pay Period
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Base Salary
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Overtime
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Bonuses
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Deductions
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Net Pay
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Status
-                </Table.Head>
-                <Table.Head className="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Actions
-                </Table.Head>
-              </Table.Row>
-            </Table.Header>
-            <Table.Body className="bg-white divide-y divide-gray-200">
-              {records.map((record) => (
-                <Table.Row key={record.id} className="hover:bg-gray-50">
-                  {hasPermission(['ADMIN', 'HR']) && (
-                    <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                      <div className="flex items-center">
-                        <div className="flex-shrink-0 h-10 w-10">
-                          <div className="h-10 w-10 rounded-full bg-indigo-100 flex items-center justify-center">
-                            <span className="text-sm font-medium text-indigo-800">
-                              {record.employee?.firstName[0]}{record.employee?.lastName[0]}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="ml-4">
-                          <div className="text-sm font-medium text-gray-900">
-                            {record.employee?.firstName} {record.employee?.lastName}
-                          </div>
-                          <div className="text-sm text-gray-500">{record.employee?.employeeId}</div>
-                        </div>
-                      </div>
-                    </Table.Cell>
-                  )}
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900">
-                      {format(new Date(record.payPeriodStart), 'dd MMM')} - {format(new Date(record.payPeriodEnd), 'dd MMM yyyy')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900 flex items-center">
-                      <FaIndianRupeeSign className="h-3 w-3 mr-0.5" />
-                      {formatCurrency(record.baseSalary).replace('₹', '')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900 flex items-center">
-                      <FaIndianRupeeSign className="h-3 w-3 mr-0.5" />
-                      {formatCurrency(record.overtime).replace('₹', '')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900 flex items-center">
-                      <FaIndianRupeeSign className="h-3 w-3 mr-0.5" />
-                      {formatCurrency(record.bonuses).replace('₹', '')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900 flex items-center">
-                      <FaIndianRupeeSign className="h-3 w-3 mr-0.5" />
-                      {formatCurrency(record.deductions).replace('₹', '')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm font-semibold text-gray-900 flex items-center">
-                      <FaIndianRupeeSign className="h-3.5 w-3.5 mr-0.5" />
-                      {formatCurrency(record.netPay).replace('₹', '')}
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                    {getStatusBadge(record.status)}
-                  </Table.Cell>
-                  <Table.Cell className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                    <button
-                      onClick={() => handleDownloadPayslip(record.id)}
-                      className="text-indigo-600 hover:text-indigo-900 inline-flex items-center"
-                    >
-                      <DocumentArrowDownIcon className="h-4 w-4 mr-1" />
-                      Download
-                    </button>
-                  </Table.Cell>
-                </Table.Row>
-              ))}
-            </Table.Body>
-          </Table>
-
-          {records.length === 0 && (
-            <div className="text-center py-12 bg-gray-50">
-              <FaIndianRupeeSign className="mx-auto h-12 w-12 text-gray-400" />
-              <h3 className="mt-2 text-sm font-medium text-gray-900">No payroll records found</h3>
-              <p className="mt-1 text-sm text-gray-500">
-                Try adjusting your search or filter criteria
-              </p>
-            </div>
+          )}
+          {draft && canManage && (
+            <>
+              <button type="button" onClick={() => recalc.mutate()} disabled={recalc.isLoading} className="px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+                {recalc.isLoading ? 'Recalculating…' : 'Recalculate'}
+              </button>
+              <button type="button" onClick={() => setConfirm('delete')} className="px-3 py-2 text-sm rounded-md text-red-700 hover:bg-red-50">Delete draft</button>
+            </>
+          )}
+          {draft && canApprove && <button type="button" onClick={() => setConfirm('approve')} className="px-4 py-2 text-sm rounded-md bg-green-600 text-white hover:bg-green-700">Approve &amp; lock</button>}
+          {run.status === 'APPROVED' && canApprove && (
+            <>
+              <button type="button" onClick={() => setConfirm('reopen')} className="px-3 py-2 text-sm rounded-md border border-amber-300 text-amber-800 hover:bg-amber-50">Reopen</button>
+              <button type="button" onClick={() => setConfirm('paid')} className="px-3 py-2 text-sm rounded-md bg-indigo-600 text-white hover:bg-indigo-700">Mark paid</button>
+            </>
           )}
         </div>
       </div>
 
-      {/* Pagination */}
-      {pagination && pagination.pages > 1 && (
-        <div className="bg-white px-4 py-3 flex items-center justify-between border-t border-gray-200 sm:px-6 rounded-b-lg">
-          <div className="hidden sm:flex-1 sm:flex sm:items-center sm:justify-between">
-            <div>
-              <p className="text-sm text-gray-700">
-                Showing <span className="font-medium">{((pagination.page - 1) * pagination.limit) + 1}</span> to{' '}
-                <span className="font-medium">{Math.min(pagination.page * pagination.limit, pagination.total)}</span> of{' '}
-                <span className="font-medium">{pagination.total}</span> results
-              </p>
-            </div>
-            <div>
-              <nav className="relative z-0 inline-flex rounded-md shadow-sm -space-x-px" aria-label="Pagination">
-                <button
-                  onClick={() => setPage(page - 1)}
-                  disabled={page === 1}
-                  className="relative inline-flex items-center px-2 py-2 rounded-l-md border border-gray-300 bg-white text-sm font-medium text-gray-500 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Previous
-                </button>
-                <button
-                  onClick={() => setPage(page + 1)}
-                  disabled={page === pagination.pages}
-                  className="relative inline-flex items-center px-2 py-2 rounded-r-md border border-gray-300 bg-white text-sm font-medium text-gray-500 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Next
-                </button>
-              </nav>
-            </div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        {[['Employees', run.employeeCount], ['Gross pay', money(run.totalGross)], ['Deductions', money(run.totalDeductions)], ['Net pay', money(run.totalNet)]].map(([k, v]) => (
+          <div key={k} className="bg-white rounded-lg border border-gray-200 p-4">
+            <div className="text-sm text-gray-500">{k}</div>
+            <div className="mt-1 text-2xl font-semibold tabular-nums">{v}</div>
           </div>
+        ))}
+      </div>
+
+      {(run.warnings.length > 0 || run.missingBankDetails > 0) && (
+        <div className={`rounded-lg border p-4 ${blocking.length ? 'border-red-200 bg-red-50' : 'border-amber-200 bg-amber-50'}`}>
+          <div className="flex items-center gap-2 font-medium text-gray-900 mb-2">
+            <ExclamationTriangleIcon className="h-5 w-5 text-amber-600" /> Check before approving
+          </div>
+          <ul className="text-sm text-gray-800 space-y-1 list-disc pl-5 max-h-48 overflow-y-auto">
+            {run.missingBankDetails > 0 && <li>{run.missingBankDetails} employee(s) have no bank account; add it on their profile's Salary tab before exporting the bank file.</li>}
+            {run.warnings.map((w, i) => <li key={i}>{w.message}</li>)}
+          </ul>
         </div>
       )}
+
+      <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-gray-200 text-sm">
+            <thead className="bg-gray-50">
+              <tr>
+                <th className="px-4 py-3 text-left font-medium text-gray-600">Employee</th>
+                {['Paid / basis days', 'LOP', 'Gross', 'Deductions', 'Net pay'].map((h) => <th key={h} className="px-4 py-3 text-right font-medium text-gray-600 whitespace-nowrap">{h}</th>)}
+                <th className="px-4 py-3" />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {run.records.map((r) => (
+                <tr key={r.id} className="hover:bg-gray-50 align-top">
+                  <td className="px-4 py-2.5">
+                    <div className="font-medium text-gray-900">{r.employee.firstName} {r.employee.lastName}</div>
+                    <div className="text-xs text-gray-500">
+                      {r.employee.employeeId}{r.employee.department?.name && ` · ${r.employee.department.name}`}
+                      {r.breakdown?.joined && ` · joined ${r.breakdown.joined}`}
+                      {r.breakdown?.exited && ` · left ${r.breakdown.exited}`}
+                    </div>
+                    {r.adjustmentNote && <div className="text-xs text-indigo-700 mt-0.5">{r.adjustmentNote}</div>}
+                  </td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{r.paidDays} / {r.workingDays}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums" title={`Unpaid leave ${r.breakdown?.lopFromLeave || 0}, absences ${r.breakdown?.lopFromAttendance || 0}`}>{r.lopDays || 0}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{money(r.grossPay)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums">{money(r.grossPay - r.netPay)}</td>
+                  <td className="px-4 py-2.5 text-right tabular-nums font-semibold">{money(r.netPay)}</td>
+                  <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                    <button type="button" onClick={() => setPayslipFor(r.id)} className="text-xs text-indigo-600 hover:text-indigo-900">Payslip</button>
+                    {draft && canManage && <button type="button" onClick={() => setAdjusting(r)} className="ml-3 text-xs text-gray-600 hover:text-gray-900">Bonus / deduction</button>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section className="bg-white rounded-lg border border-gray-200 p-4">
+          <h2 className="font-semibold text-gray-900 mb-3">Cost by department</h2>
+          <table className="min-w-full text-sm">
+            <thead><tr className="text-gray-500"><th className="text-left py-1 font-medium">Department</th><th className="text-right py-1 font-medium">People</th><th className="text-right py-1 font-medium">Gross</th><th className="text-right py-1 font-medium">Net</th></tr></thead>
+            <tbody className="divide-y divide-gray-100">
+              {run.departments.map((d) => <tr key={d.department}><td className="py-1.5">{d.department}</td><td className="py-1.5 text-right tabular-nums">{d.employees}</td><td className="py-1.5 text-right tabular-nums">{money(d.gross)}</td><td className="py-1.5 text-right tabular-nums">{money(d.net)}</td></tr>)}
+            </tbody>
+          </table>
+        </section>
+        <section className="bg-white rounded-lg border border-gray-200 p-4">
+          <h2 className="font-semibold text-gray-900 mb-3">Deductions summary</h2>
+          {Object.keys(run.deductionTotals).length === 0 ? <p className="text-sm text-gray-500">No deductions.</p> : (
+            <ul className="divide-y divide-gray-100 text-sm">
+              {Object.entries(run.deductionTotals).map(([k, v]) => <li key={k} className="py-1.5 flex justify-between"><span>{k}</span><span className="tabular-nums">{money(v)}</span></li>)}
+            </ul>
+          )}
+        </section>
+      </div>
+
+      <ConfirmDialog
+        open={!!confirm}
+        onClose={() => setConfirm(null)}
+        onConfirm={(reason) => act.mutate({ kind: confirm, reason })}
+        title={cc?.[0]}
+        message={cc?.[1]}
+        confirmLabel={cc?.[2]}
+        danger={cc?.[3]}
+        requireReason={cc?.[4]}
+        loading={act.isLoading}
+      />
+
+      <Modal open={!!adjusting} onClose={() => setAdjusting(null)} title="One-off bonus or deduction" size="sm">
+        {adjusting && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              const fd = new FormData(e.target)
+              adjust.mutate({ id: adjusting.id, payload: { bonus: fd.get('bonus'), extraDeduction: fd.get('extraDeduction'), note: fd.get('note') } })
+            }}
+            className="space-y-4"
+          >
+            <p className="text-sm text-gray-600">{adjusting.employee.firstName} {adjusting.employee.lastName} · {monthLabel(run.year, run.month)} only. Kept when the run is recalculated.</p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="adj-bonus" className="block text-sm font-medium text-gray-700 mb-1">Bonus</label>
+                <input id="adj-bonus" name="bonus" type="number" min={0} step="0.01" defaultValue={adjusting.breakdown?.bonus || ''} className={`${inputClass} w-full`} />
+              </div>
+              <div>
+                <label htmlFor="adj-ded" className="block text-sm font-medium text-gray-700 mb-1">Extra deduction</label>
+                <input id="adj-ded" name="extraDeduction" type="number" min={0} step="0.01" defaultValue={adjusting.breakdown?.extraDeduction || ''} className={`${inputClass} w-full`} />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="adj-note" className="block text-sm font-medium text-gray-700 mb-1">Note (shown on the payslip)</label>
+              <input id="adj-note" name="note" maxLength={300} defaultValue={adjusting.adjustmentNote || ''} placeholder="e.g. Festival bonus, salary advance recovery" className={`${inputClass} w-full`} />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setAdjusting(null)} className="px-4 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">Cancel</button>
+              <button type="submit" disabled={adjust.isLoading} className="px-4 py-2 text-sm rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">{adjust.isLoading ? 'Saving…' : 'Save'}</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal open={!!payslipFor} onClose={() => setPayslipFor(null)} title="Payslip" size="lg">
+        {slipLoading || !slipRes ? <div className="py-10 flex justify-center"><LoadingSpinner /></div> : <Payslip payslip={slipRes.data.payslip} />}
+      </Modal>
+    </div>
+  )
+}
+
+const Payroll = () => {
+  const { can } = useAuth()
+  const queryClient = useQueryClient()
+  const [year, setYear] = useState(new Date().getFullYear())
+  const [openRun, setOpenRun] = useState(null)
+  const [month, setMonth] = useState(lastCompletedMonth())
+
+  const { data, isLoading } = useQuery(['payroll', 'runs', year], () => payrollAPI.getRuns(year))
+  const runs = data?.data?.runs || []
+  const { data: reportRes } = useQuery(['payroll', 'yearly', year], () => payrollAPI.getYearlyReport(year))
+  const totals = reportRes?.data?.totals
+
+  const start = useMutation(() => payrollAPI.run(...month.split('-').map(Number)), {
+    onSuccess: (res) => { toast.success(res?.message || 'Calculated'); queryClient.invalidateQueries('payroll'); setOpenRun(res.data.run.id) },
+    onError: (e) => toast.error(e?.message || 'Could not run payroll')
+  })
+
+  if (openRun) return <RunDetail runId={openRun} onBack={() => setOpenRun(null)} />
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">Payroll</h1>
+          <p className="mt-1 text-sm text-gray-600">Pay is calculated from salary structures, attendance and unpaid leave. Approving a month locks it.</p>
+        </div>
+        {can('payroll.manage') && (
+          <div className="flex items-end gap-2">
+            <label className="text-sm text-gray-700">Month
+              <input type="month" value={month} max={lastCompletedMonth()} onChange={(e) => setMonth(e.target.value)} className={`${inputClass} block mt-1`} />
+            </label>
+            <button type="button" onClick={() => start.mutate()} disabled={start.isLoading || !month}
+              className="px-4 py-2 text-sm rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+              {start.isLoading ? 'Calculating…' : 'Run payroll'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <select value={year} onChange={(e) => setYear(Number(e.target.value))} className={inputClass} aria-label="Year">
+          {[0, 1, 2].map((i) => new Date().getFullYear() - i).map((y) => <option key={y} value={y}>{y}</option>)}
+        </select>
+        {totals && <span className="text-sm text-gray-600">Year to date: gross {money(totals.gross)} · deductions {money(totals.deductions)} · net {money(totals.net)}</span>}
+      </div>
+
+      <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
+        {isLoading ? <div className="py-16 flex justify-center"><LoadingSpinner /></div> : runs.length === 0 ? (
+          <div className="py-16 text-center text-sm text-gray-500 space-y-1">
+            <p>No payroll for {year} yet.</p>
+            <p>Set salary structures on each employee's Salary tab, then choose a month and Run payroll.</p>
+          </div>
+        ) : (
+          <table className="min-w-full divide-y divide-gray-200 text-sm">
+            <thead className="bg-gray-50">
+              <tr>
+                <th className="px-4 py-3 text-left font-medium text-gray-600">Month</th>
+                <th className="px-4 py-3 text-left font-medium text-gray-600">Status</th>
+                <th className="px-4 py-3 text-right font-medium text-gray-600">Employees</th>
+                <th className="px-4 py-3 text-right font-medium text-gray-600">Gross</th>
+                <th className="px-4 py-3 text-right font-medium text-gray-600">Net pay</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {runs.map((r) => {
+                const [variant, label] = STATUS[r.status] || ['default', r.status]
+                return (
+                  <tr key={r.id} className="hover:bg-gray-50 cursor-pointer" onClick={() => setOpenRun(r.id)}>
+                    <td className="px-4 py-3 font-medium text-indigo-700">{monthLabel(r.year, r.month)}</td>
+                    <td className="px-4 py-3"><Badge variant={variant} size="sm">{label}</Badge></td>
+                    <td className="px-4 py-3 text-right tabular-nums">{r.employeeCount}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">{money(r.totalGross)}</td>
+                    <td className="px-4 py-3 text-right tabular-nums font-semibold">{money(r.totalNet)}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
     </div>
   )
 }

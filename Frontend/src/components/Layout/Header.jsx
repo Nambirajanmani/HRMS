@@ -3,24 +3,25 @@ import { Menu, Transition } from '@headlessui/react'
 import { Link, useNavigate } from 'react-router-dom'
 import { 
   Bars3Icon, 
-  BellIcon, 
   UserCircleIcon, 
   ArrowRightOnRectangleIcon,
   CogIcon,
-  MagnifyingGlassIcon,
   ChevronDownIcon
 } from '@heroicons/react/24/outline'
 import { useAuth } from '../../contexts/AuthContext'
+import GlobalSearch from './GlobalSearch'
+import NotificationBell from './NotificationBell'
 import { cn } from '../../utils/cn'
 
 const Header = ({ setSidebarOpen, sidebarCollapsed }) => {
-  const { user, logout } = useAuth()
+  const { user, logout, can } = useAuth()
   const navigate = useNavigate()
 
   const handleLogout = async () => {
     try {
+      const isEmployee = (user?.role || '').toLowerCase() === 'employee'
       await logout()
-      navigate('/login')
+      navigate(isEmployee ? '/login' : '/admin/login')
     } catch (error) {
       console.error('Logout failed:', error)
     }
@@ -28,7 +29,7 @@ const Header = ({ setSidebarOpen, sidebarCollapsed }) => {
 
   const userNavigation = [
     { name: 'Your Profile', href: '/profile', icon: UserCircleIcon },
-    { name: 'Settings', href: '/settings', icon: CogIcon },
+    ...(can('settings.view') ? [{ name: 'Settings', href: '/settings', icon: CogIcon }] : []),
     { name: 'Sign Out', onClick: handleLogout, icon: ArrowRightOnRectangleIcon },
   ]
 
@@ -79,96 +80,11 @@ const Header = ({ setSidebarOpen, sidebarCollapsed }) => {
       <div className="h-6 w-px bg-gray-200 lg:hidden" aria-hidden="true" />
 
       <div className="flex flex-1 gap-x-4 self-stretch lg:gap-x-6">
-        {/* Search bar */}
-        <div className="relative flex flex-1 items-center max-w-md">
-          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-            <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" aria-hidden="true" />
-          </div>
-          <input
-            type="text"
-            placeholder="Search employees, departments..."
-            className="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm transition-colors"
-          />
-        </div>
+        {/* Global search (only for roles that can look up employees or departments) */}
+        {can('employees.view') || can('departments.view') ? <GlobalSearch /> : <div className="flex-1" />}
 
         <div className="flex items-center gap-x-4 lg:gap-x-6">
-          {/* Notifications */}
-          <Menu as="div" className="relative">
-            <Menu.Button className="relative -m-2.5 p-2.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-md transition-colors">
-              <span className="sr-only">View notifications</span>
-              <BellIcon className="h-6 w-6" aria-hidden="true" />
-              {/* Notification badge */}
-              <span className="absolute top-1.5 right-1.5 block h-2.5 w-2.5 rounded-full bg-red-500 ring-2 ring-white" />
-            </Menu.Button>
-            <Transition
-              as={Fragment}
-              enter="transition ease-out duration-100"
-              enterFrom="transform opacity-0 scale-95"
-              enterTo="transform opacity-100 scale-100"
-              leave="transition ease-in duration-75"
-              leaveFrom="transform opacity-100 scale-100"
-              leaveTo="transform opacity-0 scale-95"
-            >
-              <Menu.Items className="absolute right-0 z-10 mt-2 w-80 origin-top-right rounded-md bg-white py-2 shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none">
-                <div className="px-4 py-3 border-b border-gray-100">
-                  <h3 className="text-sm font-semibold text-gray-900">Notifications</h3>
-                </div>
-                <div className="max-h-96 overflow-y-auto">
-                  {/* Sample notifications */}
-                  <div className="px-4 py-3 hover:bg-gray-50 border-b border-gray-100">
-                    <div className="flex items-start space-x-3">
-                      <div className="flex-shrink-0 w-2 h-2 mt-2 bg-blue-500 rounded-full"></div>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-gray-900">
-                          New leave request submitted
-                        </p>
-                        <p className="text-xs text-gray-500 mt-1">
-                          John Doe requested leave for Dec 25-26
-                        </p>
-                        <p className="text-xs text-gray-400 mt-1">2 hours ago</p>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="px-4 py-3 hover:bg-gray-50 border-b border-gray-100">
-                    <div className="flex items-start space-x-3">
-                      <div className="flex-shrink-0 w-2 h-2 mt-2 bg-green-500 rounded-full"></div>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-gray-900">
-                          Attendance marked
-                        </p>
-                        <p className="text-xs text-gray-500 mt-1">
-                          You checked in at 9:00 AM today
-                        </p>
-                        <p className="text-xs text-gray-400 mt-1">4 hours ago</p>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="px-4 py-3 hover:bg-gray-50">
-                    <div className="flex items-start space-x-3">
-                      <div className="flex-shrink-0 w-2 h-2 mt-2 bg-yellow-500 rounded-full"></div>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-gray-900">
-                          Payroll processed
-                        </p>
-                        <p className="text-xs text-gray-500 mt-1">
-                          December payroll has been processed
-                        </p>
-                        <p className="text-xs text-gray-400 mt-1">1 day ago</p>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                <div className="px-4 py-2 border-t border-gray-100">
-                  <Link
-                    to="/notifications"
-                    className="block text-center text-sm font-medium text-indigo-600 hover:text-indigo-500"
-                  >
-                    View all notifications
-                  </Link>
-                </div>
-              </Menu.Items>
-            </Transition>
-          </Menu>
+          <NotificationBell />
 
           {/* Separator */}
           <div className="hidden lg:block lg:h-6 lg:w-px lg:bg-gray-200" aria-hidden="true" />

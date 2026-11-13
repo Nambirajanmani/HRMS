@@ -29,7 +29,6 @@ const CreateEmployee = () => {
     reset
   } = useForm({
     defaultValues: {
-      employeeId: '',
       firstName: '',
       lastName: '',
       email: '',
@@ -80,12 +79,23 @@ const CreateEmployee = () => {
   const createEmployeeMutation = useMutation(
     (data) => employeeAPI.create(data),
     {
-      onSuccess: (data) => {
-        toast.success('Employee created successfully!');
+      onSuccess: (res) => {
+        toast.success(res?.message || 'Employee created');
         reset(); // Reset form after successful submission
-        navigate(`/employees/${data.employee.id}/edit?step=4`);
+        navigate(`/employees/${res.data.employee.id}`);
       },
-      onError: (error) => {
+      onError: (error, submitted) => {
+        // Same name + date of birth / phone as an existing employee: let the admin confirm
+        if (error?.code === 'POSSIBLE_DUPLICATE') {
+          if (window.confirm(`${error.message}
+
+Save anyway?`)) {
+            createEmployeeMutation.mutate({ ...submitted, allowDuplicateName: true });
+            return;
+          }
+          setIsSubmitting(false);
+          return;
+        }
         console.error('Create employee error:', {
           message: error.message,
           response: error.response?.data,
@@ -138,8 +148,9 @@ const CreateEmployee = () => {
       label: key.replace('_', ' ')
     })), []);
 
+  // New employees start in a working status; Inactive / Exited are set later through actions
   const employmentStatusOptions = useMemo(() =>
-    Object.entries(EMPLOYMENT_STATUS).map(([key, value]) => ({
+    Object.entries(EMPLOYMENT_STATUS).filter(([, value]) => ['ACTIVE', 'PROBATION', 'ON_LEAVE'].includes(value)).map(([key, value]) => ({
       value,
       label: key.replace('_', ' ')
     })), []);
@@ -162,7 +173,7 @@ const CreateEmployee = () => {
       id: 1,
       title: 'Basic Information',
       description: 'Personal details and contact information',
-      fields: ['employeeId', 'firstName', 'lastName', 'email', 'phone']
+      fields: ['firstName', 'lastName', 'email', 'phone']
     },
     {
       id: 2,
@@ -201,7 +212,6 @@ const CreateEmployee = () => {
     try {
       // Clean and format data according to API requirements
       const formattedData = {
-        employeeId: data.employeeId?.trim(),
         firstName: data.firstName?.trim(),
         lastName: data.lastName?.trim(),
         email: data.email?.trim(),
@@ -362,18 +372,10 @@ const CreateEmployee = () => {
         return (
           <div className="space-y-6">
             <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
-              <FormField
-                name="employeeId"
-                control={control}
-                label="Employee ID"
-                placeholder="EMP001"
-                required
-                rules={{
-                  required: 'Employee ID is required',
-                  minLength: { value: 1, message: 'Employee ID is required' },
-                  maxLength: { value: 50, message: 'Employee ID too long' }
-                }}
-              />
+              <div className="sm:col-span-2 rounded-md bg-gray-50 border border-gray-200 px-4 py-3 text-sm text-gray-600">
+                <span className="font-medium text-gray-700">Employee ID</span> is generated automatically when you save
+                (format set in Settings &gt; Company). IDs are never reused.
+              </div>
               <FormField
                 name="email"
                 control={control}
