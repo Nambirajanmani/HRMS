@@ -51,12 +51,16 @@ For whoever installs and looks after the HRMS server. Follow the steps in order 
 
 - [ ] Create the real Admin logins, two people if possible: `npm run create-admin -- name@company.com`. The password is typed at the prompt.
 - [ ] Sign in as the real Admin. Under **Users & Roles**, disable `admin@example.com` and any remaining test logins.
+- [ ] **HR staff:** add each HR person as an employee, approve their login, then change their role to **HR** under **Users & Roles**. They sign in at `/admin/login`.
+- [ ] **Managers:** give team leads the **Manager** role, and set them as the manager of their team members (employee profile › Edit, or **Org Chart**).
 
 ## 6. Company data
 
 - [ ] **Settings › Company:** name, address, currency, time zone, financial year, employee ID format.
 - [ ] **Settings › Attendance:** work hours, late-after minutes, half-day and absent thresholds, weekly offs.
 - [ ] **Settings › Payroll:** cycle, PF %, professional tax, loss-of-pay basis, whether absent days cut pay.
+- [ ] **Settings › Employment:** probation length (default 6 months) and notice period (default 30 days).
+- [ ] **Settings › Attendance:** how far back employees may request corrections (default 30 days).
 - [ ] **Settings › Holidays:** this year's holidays.
 - [ ] **Settings › Leave types:** casual, sick and others, with days per year and carry-forward.
 - [ ] **Departments and designations.**
@@ -77,6 +81,8 @@ For whoever installs and looks after the HRMS server. Follow the steps in order 
 
 | Task | How |
 |---|---|
+| HR alerts | Probation-ending and document-expiry notifications are checked at start-up and every 6 hours. They are sent once each. |
+| Recruitment resumes | Stored privately under `DOCUMENT_STORAGE_DIR\_candidates`; included in the nightly backup. |
 | Is it running? | Open `http://<server>:3001/api/health`. It should show `"database":"Connected"`. |
 | Restart | `Restart-ScheduledTask "HRMS Server"`, or reboot |
 | Logs | `Backend\logs\error.log` and `combined.log` |

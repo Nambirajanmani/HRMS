@@ -105,3 +105,14 @@ export const createLeaveType = async (token, overrides = {}) => {
   const body = expectStatus(res, 201, 'create leave type');
   return body.data.policy || body.data;
 };
+
+// A person (employee record + approved login) whose role is then changed by the Admin.
+// Returns a session in that role; HR/Admin/Manager sign in on the admin portal.
+export const createPersonWithRole = async (adminTok, role, overrides = {}) => {
+  const e = await createEmployee(adminTok, overrides)
+  const s = await approveAndLogin(adminTok, e)
+  if (role === 'EMPLOYEE') return { ...s, employee: e }
+  expectStatus(await api('PATCH', `/users/${s.user.id}/role`, { token: adminTok, body: { role } }), 200, `make ${role}`)
+  const again = await login(s.email, s.password, role === 'EMPLOYEE' ? 'employee' : 'admin')
+  return { token: again.accessToken, user: again.user, employee: e, email: s.email, password: s.password }
+}

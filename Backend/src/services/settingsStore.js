@@ -16,6 +16,7 @@ export const SETTING_CATEGORIES = {
   company: 'Company profile',
   attendance: 'Attendance rules',
   payroll: 'Payroll',
+  employment: 'Employment',
   security: 'Security',
 };
 
@@ -91,6 +92,12 @@ export const SETTING_DEFINITIONS = {
     schema: z.array(z.number().int().min(0).max(6)).max(6, 'At least one working day is required'),
   },
 
+  'attendance.regularizationDays': {
+    category: 'attendance', label: 'Employees may request corrections for the last (days)', type: 'number', default: 30,
+    help: 'How far back an employee can ask HR to fix a missing check-out or wrong time.',
+    schema: z.number().int().min(1).max(90),
+  },
+
   // ---- Payroll (CONFIRM) ----
   'payroll.cycle': {
     category: 'payroll', label: 'Pay cycle', type: 'select', default: 'MONTHLY', options: ['MONTHLY'],
@@ -118,6 +125,18 @@ export const SETTING_DEFINITIONS = {
     category: 'payroll', label: 'Deduct pay for absent days', type: 'boolean', default: true,
     help: 'On: absent days (no check-in) and half days reduce pay. Off: only unpaid leave reduces pay.',
     schema: z.boolean(),
+  },
+
+  // ---- Employment ----
+  'employment.probationMonths': {
+    category: 'employment', label: 'Probation length (months)', type: 'number', default: 6, // (CONFIRM)
+    help: 'Used to suggest the probation end date for new employees on probation. 0 = no probation.',
+    schema: z.number().int().min(0).max(24),
+  },
+  'employment.noticePeriodDays': {
+    category: 'employment', label: 'Notice period (days)', type: 'number', default: 30, // (CONFIRM)
+    help: 'Suggested last working day when a resignation is recorded.',
+    schema: z.number().int().min(0).max(180),
   },
 
   // ---- Security ----

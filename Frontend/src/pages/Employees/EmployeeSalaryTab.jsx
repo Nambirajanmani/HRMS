@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from 'react-query'
 import toast from 'react-hot-toast'
 import { employeeAPI, payrollAPI } from '../../services/api'
+import SalaryHistory from './SalaryHistory'
 
 const EARNINGS = [
   ['basic', 'Basic'],
@@ -84,9 +85,12 @@ const EmployeeSalaryTab = ({ employee, canEdit }) => {
     return { gross, deductions, net: gross - deductions }
   }, [form])
 
-  const save = useMutation(() => employeeAPI.saveSalary(employee.id, form), {
-    onSuccess: () => {
-      toast.success('Salary structure saved')
+  const [reason, setReason] = useState('')
+  const save = useMutation(() => employeeAPI.saveSalary(employee.id, { ...form, ...(reason.trim() && { reason: reason.trim() }) }), {
+    onSuccess: (res) => {
+      toast.success(res?.message || 'Salary structure saved')
+      setReason('')
+      queryClient.invalidateQueries(['salary-history', employee.id])
       setEditing(false)
       queryClient.invalidateQueries(['employee', employee.id])
     },
@@ -169,6 +173,12 @@ const EmployeeSalaryTab = ({ employee, canEdit }) => {
       )}
 
       {editing && (
+        <input type="text" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={300}
+          placeholder="Reason for the change (optional), e.g. Annual raise" aria-label="Reason for the change"
+          className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
+      )}
+
+      {editing && (
         <div className="flex justify-end gap-2">
           {current && (
             <button type="button" onClick={() => setEditing(false)} className="px-4 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">Cancel</button>
@@ -180,6 +190,7 @@ const EmployeeSalaryTab = ({ employee, canEdit }) => {
         </div>
       )}
     </form>
+    <SalaryHistory employeeId={employee.id} />
     <BankDetails employee={employee} canEdit={canEdit} />
     </div>
   )

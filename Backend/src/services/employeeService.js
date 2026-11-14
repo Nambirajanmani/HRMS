@@ -17,6 +17,10 @@ import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { getSettings } from './settingsStore.js';
 import logger from '../utils/logger.js';
 import { like } from '../utils/dbText.js';
+import { ensureChecklist, defaultProbationEnd, assertOffboardingReady } from './lifecycleService.js';
+import { recordManagerChange, resolveEffectiveDate } from './reportingService.js';
+import { notifyHr } from './alertsService.js';
+import { cancelRequest as cancelLeaveRequest } from './leaveService.js';
 
 export const WORKING_STATUSES = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
 const EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN', 'CONSULTANT'];
@@ -361,6 +365,11 @@ export const createEmployee = async (data, req, options = {}) => {
 
   // Everything that is slow or uses the global client happens before the transaction opens
   const idSettings = await getSettings(ID_SETTINGS);
+  // On probation without an end date: suggest one from Settings > Employment
+  if (input.employmentStatus === 'PROBATION' && !input.probationEndDate) {
+    const end = await defaultProbationEnd(input.hireDate.toISOString().slice(0, 10));
+    if (end) input.probationEndDate = new Date(`${end}T00:00:00.000Z`);
+  }
   const lockedPassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10); // unusable until approval
 
   const employee = await prisma.$transaction(async (tx) => {
@@ -386,6 +395,11 @@ export const createEmployee = async (data, req, options = {}) => {
   });
 
   await createAuditLog(req.user.id, 'CREATE', 'employees', employee.id, null, employee, req);
+  await ensureChecklist(employee.id, 'ONBOARDING'); // every new employee starts with an onboarding checklist
+  await notifyHr(`New employee added: ${employee.firstName} ${employee.lastName} (${employee.employeeId})`, `/employees/${employee.id}`, null, req.user.id);
+  if (employee.managerId) {
+    await recordManagerChange(prisma, { employeeId: employee.id, from: null, to: employee.managerId, effectiveDate: employee.hireDate.toISOString().slice(0, 10), reason: 'Initial manager', changedById: req.user.id });
+  }
   logger.info('Employee created', { employeeId: employee.employeeId, by: req.user.id });
   return employee;
 };
@@ -401,7 +415,11 @@ export const updateEmployee = async (id, data, req, { allowDuplicateName = false
     throw new ValidationError('Use the Deactivate or Exit action to change this status', null, 'USE_LIFECYCLE_ACTION');
   }
   if (data && data.employmentStatus === existing.employmentStatus) delete data.employmentStatus;
-  const input = parse(updateSchema, data);
+  // Manager change details travel with the edit but are not employee fields
+  const { managerEffectiveDate, managerChangeReason, ...fields } = data || {};
+  const input = parse(updateSchema, fields);
+  const managerChanged = input.managerId !== undefined && (input.managerId || null) !== (existing.managerId || null);
+  const effective = managerChanged ? await resolveEffectiveDate(managerEffectiveDate, existing.hireDate) : null;
 
   if (input.employmentStatus && !WORKING_STATUSES.includes(existing.employmentStatus)) {
     throw new ValidationError('Reactivate this employee before changing their status', null, 'NOT_WORKING');
@@ -421,6 +439,9 @@ export const updateEmployee = async (id, data, req, { allowDuplicateName = false
       data: { ...input, updatedById: req.user.id },
       include: listInclude,
     });
+    if (managerChanged) {
+      await recordManagerChange(tx, { employeeId: id, from: existing.managerId, to: input.managerId, effectiveDate: effective, reason: managerChangeReason ? String(managerChangeReason).slice(0, 300) : null, changedById: req.user.id });
+    }
     // Keep the login email in step with the employee email
     if (input.email && existing.userId && input.email !== existing.email) {
       await tx.user.update({ where: { id: existing.userId }, data: { email: input.email } });
@@ -499,6 +520,7 @@ const exitSchema = z.object({
 
 export const exitEmployee = async (id, body, req) => {
   const input = parse(exitSchema, body);
+  await assertOffboardingReady(id); // handover, clearance, settlement... must be done or marked not applicable
   const existing = await prisma.employee.findUnique({
     where: { id },
     include: {
@@ -540,10 +562,20 @@ export const exitEmployee = async (id, body, req) => {
     });
   });
 
+  // Nothing should stay open after the last day: future leave is cancelled (approved days go back to the
+  // balance) and pending attendance-correction requests are closed
+  const lastDay = input.lastWorkingDay.toISOString().slice(0, 10);
+  const futureLeave = await prisma.leaveRequest.findMany({ where: { employeeId: id, status: { in: ['PENDING', 'APPROVED'] }, startDate: { gt: input.lastWorkingDay } }, select: { id: true } });
+  let leaveCancelled = 0;
+  for (const r of futureLeave) {
+    try { await cancelLeaveRequest(r.id, { reason: `Employee left on ${lastDay}` }, req, { isAdmin: true }); leaveCancelled += 1; } catch (err) { logger.warn('Could not cancel leave on exit', { id: r.id, error: err.message }); }
+  }
+  const { count: requestsClosed } = await prisma.attendanceRequest.updateMany({ where: { employeeId: id, status: 'PENDING' }, data: { status: 'CANCELLED', decidedAt: new Date(), decisionComment: 'Employee exited' } });
+
   await createAuditLog(req.user.id, 'UPDATE', 'employees', id,
     { employmentStatus: existing.employmentStatus },
     {
-      employmentStatus: 'TERMINATED', exitType: input.exitType, lastWorkingDay: input.lastWorkingDay,
+      employmentStatus: 'TERMINATED', exitType: input.exitType, lastWorkingDay: input.lastWorkingDay, leaveCancelled, attendanceRequestsClosed: requestsClosed,
       reason: input.reason, loginDisabled: true, departmentHeadCleared: existing.managedDepartments.map((d) => d.name),
     }, req);
   return employee;
@@ -617,13 +649,11 @@ export const salaryTotals = (s) => {
   return { gross, deductions, net: gross - deductions };
 };
 
-export const saveSalaryStructure = async (id, body, req) => {
-  const employee = await prisma.employee.findUnique({ where: { id }, include: { salaryStructure: true } });
-  if (!employee) throw new NotFoundError('Employee not found');
-  const input = parse(salarySchema, body);
-  const totals = salaryTotals(input);
-  if (totals.net < 0) throw new ValidationError('Deductions are larger than gross pay', null, 'NEGATIVE_NET');
+const SALARY_KEYS = ['basic', 'hra', 'conveyance', 'specialAllowance', 'otherAllowances', 'providentFund', 'professionalTax', 'incomeTax', 'otherDeductions'];
 
+// Write the structure and its history row (also used when an Admin approves a pending change)
+const applySalary = async (id, input, totals, req, { reason = null, revisionId = null } = {}) => {
+  const employee = await prisma.employee.findUnique({ where: { id }, include: { salaryStructure: true } });
   const structure = await prisma.$transaction(async (tx) => {
     const saved = await tx.salaryStructure.upsert({
       where: { employeeId: id },
@@ -632,12 +662,75 @@ export const saveSalaryStructure = async (id, body, req) => {
     });
     // Keep the summary field on the employee in step (monthly gross x 12)
     await tx.employee.update({ where: { id }, data: { baseSalary: totals.gross * 12, updatedById: req.user.id } });
+    if (!revisionId) {
+      await tx.salaryRevision.create({
+        data: { employeeId: id, effectiveFrom: input.effectiveFrom, values: Object.fromEntries(SALARY_KEYS.map((k) => [k, input[k]])), gross: totals.gross, net: totals.net, reason, status: 'APPLIED', requestedById: req.user.id, decidedById: req.user.id, decidedAt: new Date() },
+      });
+    }
     return saved;
   });
+  await createAuditLog(req.user.id, employee.salaryStructure ? 'UPDATE' : 'CREATE', 'salary_structures', id,
+    employee.salaryStructure, { ...structure, reason }, req);
+  return structure;
+};
 
-  await createAuditLog(req.user.id, employee.salaryStructure ? 'UPDATE' : 'CREATE', 'salary_structures', structure.id,
-    employee.salaryStructure, structure, req);
+/**
+ * Save a salary structure. Every change is kept in salary_revisions with its effective date.
+ * A change to an HR staff member's salary made by someone who is not an Admin waits for
+ * Admin approval (HR may not raise each other's pay). Your own salary is blocked earlier (guards).
+ */
+export const saveSalaryStructure = async (id, body, req) => {
+  const { reason: rawReason, ...rest } = body || {};
+  const employee = await prisma.employee.findUnique({ where: { id }, include: { salaryStructure: true, user: { select: { role: true } } } });
+  if (!employee) throw new NotFoundError('Employee not found');
+  const input = parse(salarySchema, rest);
+  const totals = salaryTotals(input);
+  if (totals.net < 0) throw new ValidationError('Deductions are larger than gross pay', null, 'NEGATIVE_NET');
+  const reason = typeof rawReason === 'string' && rawReason.trim() ? rawReason.trim().slice(0, 300) : null;
+
+  const needsApproval = String(req.user.role).toUpperCase() !== 'ADMIN' && employee.user?.role === 'HR';
+  if (needsApproval) {
+    const open = await prisma.salaryRevision.findFirst({ where: { employeeId: id, status: 'PENDING_APPROVAL' } });
+    if (open) throw new ValidationError('A salary change for this person is already waiting for Admin approval', null, 'PENDING_EXISTS');
+    const revision = await prisma.salaryRevision.create({
+      data: { employeeId: id, effectiveFrom: input.effectiveFrom, values: Object.fromEntries(SALARY_KEYS.map((k) => [k, input[k]])), gross: totals.gross, net: totals.net, reason, status: 'PENDING_APPROVAL', requestedById: req.user.id },
+    });
+    await createAuditLog(req.user.id, 'CREATE', 'salary_structures', id, null, { pendingApproval: true, gross: totals.gross, effectiveFrom: input.effectiveFrom, reason }, req);
+    const admins = await prisma.user.findMany({ where: { role: 'ADMIN', isActive: true }, select: { id: true } });
+    if (admins.length) {
+      await prisma.notification.createMany({ data: admins.map((a) => ({ userId: a.id, type: 'PAYROLL', link: `/employees/${id}`, message: `Salary change for HR staff member ${employee.firstName} ${employee.lastName} needs your approval` })) });
+    }
+    return { pendingApproval: true, revision, totals, structure: employee.salaryStructure };
+  }
+  const structure = await applySalary(id, input, totals, req, { reason });
   return { structure, totals };
+};
+
+export const salaryHistory = (employeeId) => prisma.salaryRevision.findMany({ where: { employeeId }, orderBy: { createdAt: 'desc' }, take: 50 });
+
+// Admin: approve or reject a pending salary change for an HR staff member
+export const decideSalaryRevision = async (employeeId, revisionId, body, req) => {
+  const action = body?.action;
+  const comment = typeof body?.comment === 'string' ? body.comment.trim().slice(0, 300) : '';
+  if (!['APPROVE', 'REJECT'].includes(action)) throw new ValidationError('action must be APPROVE or REJECT', null, 'VALIDATION_FAILED');
+  if (action === 'REJECT' && comment.length < 3) throw new ValidationError('Please give a reason for rejecting', null, 'COMMENT_REQUIRED');
+  const rev = await prisma.salaryRevision.findFirst({ where: { id: revisionId, employeeId } });
+  if (!rev) throw new NotFoundError('Salary change not found');
+  if (rev.status !== 'PENDING_APPROVAL') throw new ValidationError(`This change is already ${rev.status.toLowerCase().replace('_', ' ')}`, null, 'NOT_PENDING');
+  if (rev.requestedById === req.user.id) throw new ValidationError('Someone else must approve a salary change you requested', null, 'OWN_REQUEST');
+  if (action === 'APPROVE') {
+    const input = { ...rev.values, effectiveFrom: rev.effectiveFrom };
+    await applySalary(employeeId, input, { gross: rev.gross, net: rev.net }, req, { reason: rev.reason, revisionId: rev.id });
+  }
+  const updated = await prisma.salaryRevision.update({
+    where: { id: rev.id },
+    data: { status: action === 'APPROVE' ? 'APPLIED' : 'REJECTED', decidedById: req.user.id, decidedAt: new Date(), decisionComment: comment || null },
+  });
+  await createAuditLog(req.user.id, action, 'salary_structures', employeeId, { status: 'PENDING_APPROVAL' }, { status: updated.status, comment: comment || null }, req);
+  if (rev.requestedById) {
+    await prisma.notification.create({ data: { userId: rev.requestedById, type: 'PAYROLL', link: `/employees/${employeeId}`, message: `The salary change you requested was ${action === 'APPROVE' ? 'approved' : `rejected: ${comment}`}` } }).catch(() => {});
+  }
+  return updated;
 };
 
 // ---------------------------------------------------------------------------

@@ -11,10 +11,11 @@ import Pagination from '../../components/UI/Pagination'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import ConfirmDialog from '../../components/UI/ConfirmDialog'
 import DepartmentForm from './DepartmentForm'
+import DesignationsTab from '../Settings/DesignationsTab'
 
 const PAGE_SIZE = 10
 
-const Departments = () => {
+const DepartmentList = () => {
   const { can } = useAuth()
   const canManage = can('departments.manage')
   const queryClient = useQueryClient()
@@ -164,6 +165,32 @@ const Departments = () => {
         danger={statusTarget?.isActive}
         loading={statusMutation.isLoading}
       />
+    </div>
+  )
+}
+
+// Departments and the designation list (HR manages designations here; Settings is Admin-only)
+const Departments = () => {
+  const { can } = useAuth()
+  const [tab, setTab] = useState('departments')
+  const tabs = [['departments', 'Departments'], ...(can('positions.view') ? [['designations', 'Designations']] : [])]
+  return (
+    <div className="space-y-6">
+      {tabs.length > 1 && (
+        <div className="border-b border-gray-200">
+          <nav className="flex gap-6" aria-label="Departments sections">
+            {tabs.map(([key, name]) => (
+              <button key={key} type="button" onClick={() => setTab(key)} aria-current={tab === key ? 'page' : undefined}
+                className={`py-3 text-sm font-medium border-b-2 -mb-px ${tab === key ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
+                {name}
+              </button>
+            ))}
+          </nav>
+        </div>
+      )}
+      {tab === 'designations' ? (
+        <div className="bg-white rounded-lg border border-gray-200 shadow-sm p-5"><DesignationsTab canEdit={can('positions.manage')} /></div>
+      ) : <DepartmentList />}
     </div>
   )
 }

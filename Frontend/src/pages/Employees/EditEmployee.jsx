@@ -19,6 +19,9 @@ const EditEmployee = () => {
   const initialStep = parseInt(searchParams.get('step')) || 1;
   const [currentStep, setCurrentStep] = useState(initialStep);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Recorded in the reporting history when the manager changes
+  const [managerEffectiveDate, setManagerEffectiveDate] = useState(new Date().toISOString().slice(0, 10));
+  const [managerChangeReason, setManagerChangeReason] = useState('');
 
   const {
     control,
@@ -339,6 +342,13 @@ const EditEmployee = () => {
         }
       }
 
+      const previousManager = employeeData?.data?.manager?.id || '';
+      if (!data.managerId && previousManager) formattedData.managerId = null; // manager removed
+      if ((formattedData.managerId ?? previousManager) !== previousManager) {
+        formattedData.managerEffectiveDate = managerEffectiveDate;
+        if (managerChangeReason.trim()) formattedData.managerChangeReason = managerChangeReason.trim();
+      }
+
       if (data.baseSalary && !isNaN(parseFloat(data.baseSalary))) {
         formattedData.baseSalary = parseFloat(data.baseSalary);
       }
@@ -571,6 +581,19 @@ const EditEmployee = () => {
                 })}
                 disabled={managersLoading}
               />
+              {(watch('managerId') || '') !== (employeeData?.data?.manager?.id || '') && (
+                <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-md border border-indigo-200 bg-indigo-50 p-4">
+                  <p className="sm:col-span-2 text-sm text-indigo-900">The manager is changing. This is saved in the reporting history.</p>
+                  <label className="text-sm font-medium text-gray-700">Effective from
+                    <input type="date" value={managerEffectiveDate} onChange={(e) => setManagerEffectiveDate(e.target.value)}
+                      min={employeeData?.data?.hireDate?.slice(0, 10)} className="mt-1 w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
+                  </label>
+                  <label className="text-sm font-medium text-gray-700">Reason (optional)
+                    <input type="text" maxLength={300} value={managerChangeReason} onChange={(e) => setManagerChangeReason(e.target.value)}
+                      placeholder="e.g. Team restructure" className="mt-1 w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
+                  </label>
+                </div>
+              )}
               <FormField
                 name="employmentType"
                 control={control}

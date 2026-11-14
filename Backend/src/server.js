@@ -27,6 +27,10 @@ import dashboardRoutes from './routes/dashboardRoutes.js';
 import auditLogRoutes from './routes/auditLogRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
 import searchRoutes from './routes/searchRoutes.js';
+import lifecycleRoutes from './routes/lifecycleRoutes.js';
+import attendanceRequestRoutes from './routes/attendanceRequestRoutes.js';
+import recruitmentRoutes from './routes/recruitmentRoutes.js';
+import { startAlertSchedule } from './services/alertsService.js';
 
 // Import route files dynamically with guards so missing/invalid modules don't crash startup
 let authRoutes = null;
@@ -187,6 +191,7 @@ app.use(debugRoutes);
 
 // === API Routes ===
 if (authRoutes) app.use('/api/auth', authRoutes);
+app.use('/api/employees', lifecycleRoutes); // before employeeRoutes: /employees/lifecycle/... is not an employee id
 if (employeeRoutes) app.use('/api/employees', employeeRoutes);
 if (timeRoutes) app.use('/api/employees', timeRoutes);
 if (departmentRoutes) app.use('/api/departments', departmentRoutes);
@@ -199,6 +204,8 @@ app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/audit-logs', auditLogRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/search', searchRoutes);
+app.use('/api/attendance-requests', attendanceRequestRoutes);
+app.use('/api/recruitment', recruitmentRoutes);
 app.use('/api/payroll', payrollRoutes);
 // app.use('/api/documents', documentRoutes);
 if (leavePolicyRoutes) app.use('/api/leave-policies', leavePolicyRoutes);
@@ -299,6 +306,9 @@ process.on('unhandledRejection', (reason) => {
 });
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+// HR alerts (probation ending, documents expiring): at start-up and every 6 hours
+if (getEnvVariable('NODE_ENV', 'development') !== 'test') startAlertSchedule(6);
 
 // Initialize scheduler AFTER defining shutdown
 // schedulerService.initialize();

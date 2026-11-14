@@ -34,6 +34,17 @@ const ALLOWED = {
 };
 export const ALLOWED_EXTENSIONS = Object.keys(ALLOWED);
 
+// Shared check for any upload (also used for candidate resumes): allowed extension and matching content
+export const checkUploadedFile = (file) => {
+  if (!file) throw new ValidationError('Choose a file to upload', null, 'NO_FILE');
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const rule = ALLOWED[ext];
+  if (!rule) throw new ValidationError(`File type not allowed. Use: ${ALLOWED_EXTENSIONS.join(', ')}`, null, 'FILE_TYPE');
+  if (!file.buffer?.length) throw new ValidationError('The file is empty', null, 'EMPTY_FILE');
+  if (!rule.sniff(file.buffer)) throw new ValidationError(`The file content does not match a ${ext} file`, null, 'FILE_CONTENT_MISMATCH');
+  return { ext, mime: rule.mime };
+};
+
 export const DOCUMENT_TYPES = [
   'ID_CARD', 'PASSPORT', 'DRIVING_LICENSE', 'RESUME', 'EDUCATION_CERTIFICATE',
   'EXPERIENCE_LETTER', 'CONTRACT', 'BANK_STATEMENT', 'SALARY_SLIP', 'POLICY', 'OTHER',
@@ -63,7 +74,7 @@ const metaSchema = z.object({
   isConfidential: z.preprocess((v) => v === true || v === 'true', z.boolean()).default(false),
 });
 
-const safeDisplayName = (name) => path.basename(String(name || 'document')).replace(/[^\w.\- ()]/g, '_').slice(0, 150);
+export const safeDisplayName = (name) => path.basename(String(name || 'document')).replace(/[^\w.\- ()]/g, '_').slice(0, 150);
 
 const storedPath = (doc) => {
   // Never trust the DB path blindly: it must resolve inside STORAGE_ROOT

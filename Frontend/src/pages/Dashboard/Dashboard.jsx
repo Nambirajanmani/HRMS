@@ -8,6 +8,7 @@ import { dashboardAPI } from '../../services/api'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import { useAuth } from '../../contexts/AuthContext'
 import { timeAgo, formatMoney } from '../../utils/timeAgo'
+import HrPanels from './HrPanels'
 
 // % change badge. Direction is shown by arrow + sign, never colour alone.
 const Change = ({ change, label }) => {
@@ -143,6 +144,8 @@ const Dashboard = () => {
           )
         )}
       </div>
+
+      <HrPanels insights={d.insights} />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Panel title="Needs attention">

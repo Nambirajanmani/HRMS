@@ -32,6 +32,9 @@ model User {
   refreshTokens        RefreshToken[]
   loginHistory         LoginHistory[]
   payrollRunsApproved  PayrollRun[]   @relation("PayrollApprovedBy")
+  checklistCompleted   ChecklistItem[] @relation("ChecklistCompletedBy")
+  managerChangesMade   ManagerChange[] @relation("ManagerChangedBy")
+  attendanceDecisions  AttendanceRequest[] @relation("AttendanceRequestDecidedBy")
 
   @@map("users")
 }
@@ -77,6 +80,10 @@ model Employee {
   probationEndDate         DateTime?
   terminationDate          DateTime?
   terminationReason        String?
+  confirmedAt              DateTime?            // probation confirmed on
+  resignationDate          DateTime?            // offboarding started: resignation / notice given on
+  plannedExitDate          DateTime?            // last working day agreed during offboarding
+  exitType                 String?              // RESIGNATION, TERMINATION, RETIREMENT, END_OF_CONTRACT, OTHER
   baseSalary               Float?
   currency                 String?              @default("USD")
   bankAccountNumber        String?
@@ -116,6 +123,14 @@ model Employee {
   reviewsGiven             PerformanceReview[]  @relation("ReviewerReviews")
   trainingRecords          TrainingRecord[]
   timeEntries              TimeEntry[]
+  checklistItems           ChecklistItem[]
+  managerHistory           ManagerChange[]      @relation("ManagerHistory")
+  attendanceRequests       AttendanceRequest[]
+  salaryRevisions          SalaryRevision[]
+  hiredFromApplication     JobApplication?      @relation("HiredFromApplication")
+  leaveApprovals           LeaveRequest[]       @relation("LeaveFirstApprover")
+  managerChangesFrom       ManagerChange[]      @relation("ManagerChangeFrom")
+  managerChangesTo         ManagerChange[]      @relation("ManagerChangeTo")
   salaryStructure          SalaryStructure?
 
   @@map("employees")
@@ -246,14 +261,23 @@ model LeaveRequest {
   decidedByUserId    String?
   decisionComment    String?
   overridden         Boolean     @default(false)
+  // Two-step approval (HR portal): MANAGER -> HR, or straight to HR / ADMIN. null once decided.
+  stage              String?
+  approverEmployeeId String?     // the manager asked to approve first
+  managerDecision    String?     // APPROVED | REJECTED
+  managerComment     String?
+  managerDecidedAt   DateTime?
+  managerDecidedByUserId String?
   attachments        Json        @default("[]")
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
   approvedBy         Employee?   @relation("ApprovedLeaveRequests", fields: [approvedById], references: [id])
   employee           Employee    @relation("EmployeeLeaveRequests", fields: [employeeId], references: [id], onDelete: Cascade)
   policy             LeavePolicy @relation(fields: [policyId], references: [id])
+  approver           Employee?   @relation("LeaveFirstApprover", fields: [approverEmployeeId], references: [id], onDelete: SetNull)
 
   @@index([status])
+  @@index([approverEmployeeId, stage])
   @@index([startDate, endDate])
   @@map("leave_requests")
 }
@@ -306,6 +330,8 @@ model JobPosting {
   postedAt       DateTime          @default(now())
   closedAt       DateTime?
   expiresAt      DateTime?
+  vacancies      Int               @default(1)
+  createdById    String?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   applications   JobApplication[]
@@ -330,11 +356,26 @@ model JobApplication {
   interviewedAt DateTime?
   notes         String?
   rating        Int?
+  // HR portal recruitment
+  resumePath     String?          // private storage, relative to DOCUMENT_STORAGE_DIR/_candidates
+  resumeFileName String?
+  resumeMime     String?
+  resumeSize     Int?
+  source         String?          // referral, job portal, walk-in...
+  stageChangedAt DateTime?
+  rejectionReason String?
+  offeredSalary  Float?
+  offerJoinDate  DateTime?
+  employeeId     String?          @unique // set when the hired candidate becomes an employee
+  createdById    String?
   createdAt     DateTime          @default(now())
   updatedAt     DateTime          @updatedAt
   interviews    Interview[]
   jobPosting    JobPosting        @relation(fields: [jobPostingId], references: [id], onDelete: Cascade)
+  employee      Employee?         @relation("HiredFromApplication", fields: [employeeId], references: [id], onDelete: SetNull)
 
+  @@unique([jobPostingId, email])
+  @@index([jobPostingId, status])
   @@map("job_applications")
 }
 
@@ -349,6 +390,9 @@ model Interview {
   status        String         @default("scheduled")
   feedback      String?
   rating        Int?
+  recommendation String?       // HIRE | NO_HIRE | MAYBE
+  cancelReason  String?
+  createdById   String?
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
   application   JobApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
@@ -652,6 +696,7 @@ enum ApplicationStatus {
 
 enum PayrollStatus {
   DRAFT
+  SUBMITTED
   PROCESSED
   APPROVED
   PAID
@@ -763,9 +808,110 @@ model PayrollRun {
   notes            String?
   createdAt        DateTime        @default(now())
   updatedAt        DateTime        @updatedAt
+  // HR prepares and submits; an Admin approves or sends it back; then payslips are published
+  submittedAt      DateTime?
+  submittedById    String?
+  reviewComment    String?         // Admin's reason when sending it back
+  reviewedAt       DateTime?
+  publishedAt      DateTime?       // payslips visible to employees from this moment
+  publishedById    String?
   approvedBy       User?           @relation("PayrollApprovedBy", fields: [approvedById], references: [id])
   records          PayrollRecord[]
 
   @@unique([month, year])
   @@map("payroll_runs")
+}
+
+// Onboarding and offboarding checklists (one row per item per employee).
+// Standard items come from src/services/lifecycleService.js; "auto" items tick themselves
+// from the employee's data (e.g. login created); HR can add custom items.
+model ChecklistItem {
+  id            String    @id @default(uuid())
+  employeeId    String
+  type          String    // ONBOARDING | OFFBOARDING
+  key           String    // standard item key, or custom-<uuid>
+  label         String
+  sortOrder     Int       @default(0)
+  auto          Boolean   @default(false)
+  status        String    @default("PENDING") // PENDING | DONE | NOT_APPLICABLE
+  assignedTo    String?   // who is responsible (e.g. "IT team", a person's name)
+  dueDate       DateTime?
+  completedAt   DateTime?
+  completedById String?
+  note          String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  employee      Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  completedBy   User?     @relation("ChecklistCompletedBy", fields: [completedById], references: [id])
+
+  @@unique([employeeId, type, key])
+  @@index([type, status])
+  @@map("checklist_items")
+}
+
+// Reporting-line history: one row each time an employee's manager changes (or is first set).
+model ManagerChange {
+  id            String    @id @default(uuid())
+  employeeId    String
+  fromManagerId String?
+  toManagerId   String?
+  effectiveDate DateTime
+  reason        String?
+  changedById   String?
+  createdAt     DateTime  @default(now())
+  employee      Employee  @relation("ManagerHistory", fields: [employeeId], references: [id], onDelete: Cascade)
+  fromManager   Employee? @relation("ManagerChangeFrom", fields: [fromManagerId], references: [id], onDelete: SetNull)
+  toManager     Employee? @relation("ManagerChangeTo", fields: [toManagerId], references: [id], onDelete: SetNull)
+  changedBy     User?     @relation("ManagerChangedBy", fields: [changedById], references: [id])
+
+  @@index([employeeId, effectiveDate])
+  @@map("manager_changes")
+}
+
+// Regularization: an employee asks HR to fix a day (missing check-out, wrong time, missed check-in).
+// Approving it writes a MANUAL attendance record through services/attendanceCorrection.js.
+model AttendanceRequest {
+  id              String    @id @default(uuid())
+  employeeId      String
+  date            DateTime
+  type            String    // MISSING_CHECKOUT | MISSED_CHECKIN | WRONG_TIME | WORK_FROM_HOME | OTHER
+  requestedStatus String    @default("PRESENT") // PRESENT | HALF_DAY | WORK_FROM_HOME
+  checkIn         String?   // HH:MM in company time
+  checkOut        String?
+  reason          String
+  status          String    @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
+  decidedById     String?
+  decidedAt       DateTime?
+  decisionComment String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  employee        Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  decidedBy       User?     @relation("AttendanceRequestDecidedBy", fields: [decidedById], references: [id])
+
+  @@index([status])
+  @@index([employeeId, date])
+  @@map("attendance_requests")
+}
+
+// Every salary structure change, with its effective date. Changes to an HR staff member's
+// salary made by HR wait here (PENDING_APPROVAL) until an Admin approves them.
+model SalaryRevision {
+  id              String    @id @default(uuid())
+  employeeId      String
+  effectiveFrom   DateTime
+  values          Json      // basic, hra, conveyance, specialAllowance, otherAllowances, providentFund, professionalTax, incomeTax, otherDeductions
+  gross           Float
+  net             Float
+  reason          String?
+  status          String    @default("APPLIED") // APPLIED | PENDING_APPROVAL | REJECTED
+  requestedById   String?
+  decidedById     String?
+  decidedAt       DateTime?
+  decisionComment String?
+  createdAt       DateTime  @default(now())
+  employee        Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, createdAt])
+  @@index([status])
+  @@map("salary_revisions")
 }

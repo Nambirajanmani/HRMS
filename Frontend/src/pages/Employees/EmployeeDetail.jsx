@@ -10,6 +10,8 @@ import Modal from '../../components/UI/Modal';
 import ConfirmDialog from '../../components/UI/ConfirmDialog';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
 import EmployeeSalaryTab from './EmployeeSalaryTab';
+import EmployeeLifecycleTab from './EmployeeLifecycleTab';
+import ManagerHistory from './ManagerHistory';
 import EmployeeDocumentsTab from './EmployeeDocumentsTab';
 
 const WORKING = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
@@ -44,7 +46,7 @@ const EmployeeDetail = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { can } = useAuth();
+  const { can, user } = useAuth();
 
   const [tab, setTab] = useState('overview');
   const [action, setAction] = useState(null); // 'deactivate' | 'reactivate' | 'exit' | 'delete' | 'revoke'
@@ -89,13 +91,22 @@ const EmployeeDetail = () => {
 
   const working = WORKING.includes(employee.employmentStatus);
   const loginActive = !!employee.user?.isActive;
+  // Mirrors the server rules (utils/guards.js): non-Admins cannot act on their own record
+  // or on a record that belongs to an Admin user.
+  const isAdminUser = (user?.role || '').toUpperCase() === 'ADMIN';
+  const ownRecord = !isAdminUser && user?.employee?.id === employee.id;
+  const adminRecord = !isAdminUser && employee.user?.role === 'ADMIN';
+  const canAct = !ownRecord && !adminRecord;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const plannedExit = employee.plannedExitDate?.slice(0, 10) || null;
   const [statusVariant, statusLabel] = STATUS[employee.employmentStatus] || ['default', employee.employmentStatus];
   const canSalary = can('payroll.view');
   const tabs = [
     ['overview', 'Overview'],
     ['attendance', 'Attendance & leave'],
     ...(canSalary ? [['salary', 'Salary']] : []),
-    ['documents', `Documents (${employee.documents?.length || 0})`]
+    ['documents', `Documents (${employee.documents?.length || 0})`],
+    ...(can('employees.view') ? [['lifecycle', 'Onboarding & exit']] : [])
   ];
   const att = employee.attendanceSummary?.byStatus || {};
 
@@ -115,6 +126,12 @@ const EmployeeDetail = () => {
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-bold text-gray-900">{employee.firstName} {employee.middleName} {employee.lastName}</h1>
               <Badge variant={statusVariant}>{statusLabel}</Badge>
+              {employee.employmentStatus === 'PROBATION' && employee.probationEndDate && (
+                <span className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-0.5">Probation until {fmtDate(employee.probationEndDate)}</span>
+              )}
+              {plannedExit && employee.employmentStatus !== 'TERMINATED' && (
+                <span className="text-xs text-red-800 bg-red-50 border border-red-200 rounded px-2 py-0.5">Leaving {fmtDate(employee.plannedExitDate)}</span>
+              )}
               <Badge variant={loginActive ? 'success' : 'warning'} size="sm">{loginActive ? 'Login approved' : 'Login not approved'}</Badge>
             </div>
             <p className="mt-1 text-sm text-gray-600">
@@ -134,23 +151,23 @@ const EmployeeDetail = () => {
 
         {/* Actions */}
         <div className="flex flex-wrap gap-2 lg:justify-end">
-          {can('employees.update') && (
+          {can('employees.update') && !adminRecord && (
             <Link to={`/employees/${id}/edit`} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">
               <PencilSquareIcon className="h-4 w-4 mr-1" /> Edit
             </Link>
           )}
-          {can('users.manage') && working && (
+          {can('users.approveLogin') && canAct && working && (
             <button type="button" onClick={() => approve.mutate()} disabled={approve.isLoading}
               className="px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
               {loginActive ? 'Reset password' : 'Approve login'}
             </button>
           )}
-          {can('users.manage') && loginActive && (
+          {can('users.approveLogin') && canAct && loginActive && (
             <button type="button" onClick={() => setAction('revoke')} className="px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">
               Revoke login
             </button>
           )}
-          {can('employees.deactivate') && (working ? (
+          {can('employees.deactivate') && canAct && (working ? (
             <>
               <button type="button" onClick={() => setAction('deactivate')} className="px-3 py-2 text-sm rounded-md border border-amber-300 text-amber-800 hover:bg-amber-50">Deactivate</button>
               <button type="button" onClick={() => setAction('exit')} className="px-3 py-2 text-sm rounded-md border border-red-300 text-red-700 hover:bg-red-50">Record exit</button>
@@ -158,7 +175,7 @@ const EmployeeDetail = () => {
           ) : (
             <button type="button" onClick={() => setAction('reactivate')} className="px-3 py-2 text-sm rounded-md border border-green-300 text-green-800 hover:bg-green-50">Reactivate</button>
           ))}
-          {can('employees.deactivate') && (
+          {can('employees.delete') && (
             <button type="button" onClick={() => setAction('delete')} className="px-3 py-2 text-sm rounded-md text-gray-500 hover:text-red-700 hover:bg-red-50">Delete…</button>
           )}
         </div>
@@ -202,6 +219,7 @@ const EmployeeDetail = () => {
             <Field name="Emergency contact">{employee.emergencyContactName && `${employee.emergencyContactName}${employee.emergencyContactRelation ? ` (${employee.emergencyContactRelation})` : ''}`}</Field>
             <Field name="Emergency phone">{employee.emergencyContactPhone}</Field>
           </Section>
+          {can('employees.view') && <ManagerHistory employeeId={employee.id} />}
           <p className="text-xs text-gray-500">
             Added {fmtDate(employee.createdAt)}{employee.createdBy?.email && ` by ${employee.createdBy.email}`} · last changed {fmtDate(employee.updatedAt)}{employee.updatedBy?.email && ` by ${employee.updatedBy.email}`}
           </p>
@@ -252,13 +270,18 @@ const EmployeeDetail = () => {
 
       {tab === 'salary' && canSalary && (
         <div className="bg-white rounded-lg border border-gray-200 p-5">
-          <EmployeeSalaryTab employee={employee} canEdit={can('payroll.manage')} />
+          <EmployeeSalaryTab employee={employee} canEdit={can('payroll.manage') && canAct} />
         </div>
+      )}
+
+      {tab === 'lifecycle' && can('employees.view') && (
+        <EmployeeLifecycleTab employee={employee} canEdit={can('employees.update') && !adminRecord}
+          canLifecycle={can('employees.deactivate') && canAct} onChanged={refresh} />
       )}
 
       {tab === 'documents' && (
         <div className="bg-white rounded-lg border border-gray-200 p-5">
-          <EmployeeDocumentsTab employee={employee} canEdit={can('employees.update')} />
+          <EmployeeDocumentsTab employee={employee} canEdit={can('employees.update') && !adminRecord} />
         </div>
       )}
 
@@ -318,18 +341,18 @@ const EmployeeDetail = () => {
           <div>
             <label htmlFor="exit-lwd" className="block text-sm font-medium text-gray-700 mb-1">Last working day</label>
             <input id="exit-lwd" name="lastWorkingDay" type="date" required max={new Date().toISOString().slice(0, 10)}
-              min={employee.hireDate?.slice(0, 10)} defaultValue={new Date().toISOString().slice(0, 10)}
+              min={employee.hireDate?.slice(0, 10)} defaultValue={plannedExit && plannedExit <= todayIso ? plannedExit : todayIso}
               className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
           </div>
           <div>
             <label htmlFor="exit-type" className="block text-sm font-medium text-gray-700 mb-1">Exit type</label>
-            <select id="exit-type" name="exitType" className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
+            <select id="exit-type" name="exitType" defaultValue={employee.exitType || 'RESIGNATION'} className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm">
               {Object.entries(EXIT_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
             </select>
           </div>
           <div>
             <label htmlFor="exit-reason" className="block text-sm font-medium text-gray-700 mb-1">Reason <span className="text-red-600">*</span></label>
-            <textarea id="exit-reason" name="reason" rows={3} required minLength={3} maxLength={500}
+            <textarea id="exit-reason" name="reason" rows={3} required minLength={3} maxLength={500} defaultValue={employee.resignationDate ? employee.terminationReason || '' : ''}
               className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
           </div>
           {employee.subordinates?.length > 0 && (

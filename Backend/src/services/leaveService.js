@@ -23,7 +23,9 @@ import { NotFoundError, ValidationError, AuthorizationError } from '../utils/err
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { loadRules, todayLocal } from './attendanceEngine.js';
 import logger from '../utils/logger.js';
+import { can } from '../config/permissions.js';
 import { like } from '../utils/dbText.js';
+import { assertNotOwnRecord } from '../utils/guards.js';
 
 const WORKING = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
 const NO_BALANCE_TYPES = ['UNPAID'];
@@ -139,6 +141,8 @@ export const adjustBalance = async (id, body, req) => {
     delta: z.preprocess((v) => Number(v), z.number().int('Whole days only').refine((v) => v !== 0, 'Enter a number of days other than 0').refine((v) => Math.abs(v) <= 365, 'Too large')),
     reason: z.string({ required_error: 'A reason is required' }).trim().min(3, 'A reason is required').max(300),
   }), body);
+  const target = await prisma.leaveBalance.findUnique({ where: { id }, select: { employeeId: true } });
+  if (target) assertNotOwnRecord(req, target.employeeId, 'adjust the leave balance on');
   const b = await prisma.leaveBalance.findUnique({ where: { id }, include: { employee: { select: { employeeId: true } }, policy: { select: { name: true } } } });
   if (!b) throw new NotFoundError('Balance not found');
   const allocated = b.allocated + delta;
@@ -203,6 +207,7 @@ const requestInclude = {
     },
   },
   policy: { select: { id: true, name: true, leaveType: true } },
+  approver: { select: { id: true, firstName: true, lastName: true, employeeId: true } },
 };
 
 const assertMonthOpen = async (startYmd, endYmd) => {
@@ -222,18 +227,54 @@ const notify = async (userId, message, meta, req) => {
   }
 };
 
-const notifyAdmins = async (message, meta) => {
-  try {
-    const admins = await prisma.user.findMany({ where: { role: 'ADMIN', isActive: true }, select: { id: true } });
-    if (admins.length) {
-      await prisma.notification.createMany({ data: admins.map((a) => ({ userId: a.id, message, type: 'LEAVE', link: '/leave', meta })) });
-    }
-  } catch (err) {
-    logger.warn('Could not notify admins', { error: err.message });
-  }
-};
 
 const fmt = (d) => d.toISOString().slice(0, 10);
+
+// ---------------------------------------------------------------------------
+// Approval routing (HR portal)
+//   Employee  -> their manager (stage MANAGER) -> HR final (stage HR)
+//   No usable manager (none, left, no active admin-portal login) -> straight to HR
+//   A Manager's own leave -> straight to HR
+//   HR's own leave (and an Admin's) -> stage ADMIN: only an Admin decides
+// ---------------------------------------------------------------------------
+const APPROVER_ROLES = ['ADMIN', 'HR', 'MANAGER']; // roles that can use the admin portal to act as a manager
+
+export const routeFor = async (employeeId) => {
+  const e = await prisma.employee.findUnique({
+    where: { id: employeeId },
+    select: {
+      user: { select: { role: true } },
+      manager: { select: { id: true, employmentStatus: true, user: { select: { role: true, isActive: true } } } },
+    },
+  });
+  const role = e?.user?.role;
+  if (role === 'HR' || role === 'ADMIN') return { stage: 'ADMIN', approverEmployeeId: null };
+  if (role === 'MANAGER') return { stage: 'HR', approverEmployeeId: null };
+  const m = e?.manager;
+  const usable = m && WORKING.includes(m.employmentStatus) && m.user?.isActive && APPROVER_ROLES.includes(m.user.role);
+  return usable ? { stage: 'MANAGER', approverEmployeeId: m.id } : { stage: 'HR', approverEmployeeId: null };
+};
+
+const usersWithRoles = (roles, excludeUserId) => prisma.user.findMany({
+  where: { role: { in: roles }, isActive: true, ...(excludeUserId && { id: { not: excludeUserId } }) }, select: { id: true },
+});
+
+// Tell whoever has to act next
+const notifyStage = async (stage, approverEmployeeId, message, meta, excludeUserId) => {
+  try {
+    let userIds = [];
+    if (stage === 'MANAGER' && approverEmployeeId) {
+      const m = await prisma.employee.findUnique({ where: { id: approverEmployeeId }, select: { userId: true } });
+      userIds = m?.userId ? [m.userId] : [];
+    } else {
+      userIds = (await usersWithRoles(stage === 'ADMIN' ? ['ADMIN'] : ['ADMIN', 'HR'], excludeUserId)).map((u) => u.id);
+    }
+    const link = stage === 'MANAGER' ? '/team/leave' : '/leave';
+    if (userIds.length) await prisma.notification.createMany({ data: userIds.map((userId) => ({ userId, message, type: 'LEAVE', link, meta })) });
+  } catch (err) {
+    logger.warn('Could not notify approvers', { error: err.message });
+  }
+};
 
 const createSchema = z.object({
   employeeId: z.string().uuid().optional(),
@@ -298,16 +339,19 @@ export const createRequest = async (body, req, { isAdmin }) => {
     }
   }
 
+  const route = await routeFor(employeeId);
   const request = await prisma.leaveRequest.create({
     data: {
       employeeId, policyId: policy.id, startDate: dayKey(input.startDate), endDate: dayKey(input.endDate),
-      days, reason: input.reason, status: 'PENDING',
+      days, reason: input.reason, status: 'PENDING', stage: route.stage, approverEmployeeId: route.approverEmployeeId,
     },
     include: requestInclude,
   });
   await createAuditLog(req.user.id, 'CREATE', 'leave_requests', request.id, null,
     { employee: employee.employeeId, leaveType: policy.name, startDate: input.startDate, endDate: input.endDate, days, onBehalf: isAdmin && input.employeeId ? true : undefined }, req);
-  await notifyAdmins(`${employee.firstName} ${employee.lastName} requested ${days} day(s) of ${policy.name} (${input.startDate} to ${input.endDate})`, { leaveRequestId: request.id });
+  await notifyStage(route.stage, route.approverEmployeeId,
+    `${employee.firstName} ${employee.lastName} requested ${days} day(s) of ${policy.name} (${input.startDate} to ${input.endDate})${route.stage === 'MANAGER' ? '' : route.stage === 'ADMIN' ? ' (needs an Admin)' : ''}`,
+    { leaveRequestId: request.id }, req.user.id);
   return request;
 };
 
@@ -334,6 +378,27 @@ export const decideRequest = async (id, body, req) => {
     throw new ValidationError(isOverride ? 'A comment is required to override a decision' : 'Please give a reason for rejecting', null, 'COMMENT_REQUIRED');
   }
   if (request.employee.userId === req.user.id) throw new AuthorizationError('You cannot decide your own leave request', null, 'OWN_REQUEST');
+
+  // Stage rules for a pending request
+  const stage = request.status === 'PENDING' ? (request.stage || 'HR') : null;
+  const isFirstApprover = !!req.user.employee?.id && request.approverEmployeeId === req.user.employee.id;
+  let skippedManager = false;
+  if (stage === 'MANAGER') {
+    if (isFirstApprover) return managerDecision(request, input, req);
+    if (!can(req.user.role, 'leave.override')) {
+      throw new AuthorizationError(`Waiting for ${request.approver ? `${request.approver.firstName} ${request.approver.lastName}` : 'the manager'} to approve first`, null, 'AWAITING_MANAGER');
+    }
+    if (!input.comment || input.comment.length < 3) throw new ValidationError('Add a comment explaining why the manager step is skipped', null, 'COMMENT_REQUIRED');
+    skippedManager = true; // Admin decided without the manager: recorded as an override
+  }
+  if (stage === 'ADMIN' && String(req.user.role).toUpperCase() !== 'ADMIN') {
+    throw new AuthorizationError('This request is decided by an Admin (HR staff leave)', null, 'ADMIN_STAGE');
+  }
+  if (!can(req.user.role, 'leave.approve')) throw new AuthorizationError('You cannot give the final decision on leave', null, 'NOT_FINAL_APPROVER');
+  // Changing an earlier decision or allowing a negative balance is an Admin override
+  if ((isOverride || input.allowNegativeBalance) && !can(req.user.role, 'leave.override')) {
+    throw new AuthorizationError('Only an Admin can override a decision or allow a negative balance', null, 'OVERRIDE_ADMIN_ONLY');
+  }
   await assertMonthOpen(fmt(request.startDate), fmt(request.endDate));
 
   const year = request.startDate.getUTCFullYear();
@@ -371,9 +436,10 @@ export const decideRequest = async (id, body, req) => {
       where: { id },
       data: {
         status: target,
+        stage: null,
         decidedByUserId: req.user.id,
         decisionComment: input.comment || null,
-        overridden: isOverride || request.overridden,
+        overridden: isOverride || skippedManager || request.overridden,
         approvedById: req.user.employee?.id || null,
         approvedAt: target === 'APPROVED' ? now : request.approvedAt,
         rejectedAt: target === 'REJECTED' ? now : null,
@@ -385,7 +451,7 @@ export const decideRequest = async (id, body, req) => {
 
   await createAuditLog(req.user.id, target === 'APPROVED' ? 'APPROVE' : 'REJECT', 'leave_requests', id,
     { status: request.status },
-    { status: target, override: isOverride, comment: input.comment, days: request.days, employee: request.employee.employeeId, allowNegativeBalance: input.allowNegativeBalance || undefined }, req);
+    { status: target, override: isOverride || skippedManager, skippedManager: skippedManager || undefined, comment: input.comment, days: request.days, employee: request.employee.employeeId, allowNegativeBalance: input.allowNegativeBalance || undefined }, req);
   await notify(request.employee.userId,
     `Your ${request.policy.name} (${fmt(request.startDate)} to ${fmt(request.endDate)}) was ${target.toLowerCase()}${input.comment ? `: ${input.comment}` : ''}`,
     { leaveRequestId: id, status: target }, req);
@@ -426,9 +492,53 @@ export const cancelRequest = async (id, body, req, { isAdmin }) => {
   return updated;
 };
 
-export const listRequests = async ({ status, departmentId, employeeId, policyId, from, to, search, page = 1, limit = 20 }) => {
+// First-level decision by the employee's manager
+const managerDecision = async (request, input, req) => {
+  if (input.action === 'REJECT' && (!input.comment || input.comment.length < 3)) {
+    throw new ValidationError('Please give a reason for rejecting', null, 'COMMENT_REQUIRED');
+  }
+  await assertMonthOpen(fmt(request.startDate), fmt(request.endDate));
+  const now = new Date();
+  const approved = input.action === 'APPROVE';
+  const updated = await prisma.leaveRequest.update({
+    where: { id: request.id },
+    data: {
+      managerDecision: approved ? 'APPROVED' : 'REJECTED', managerComment: input.comment || null,
+      managerDecidedAt: now, managerDecidedByUserId: req.user.id,
+      ...(approved
+        ? { stage: 'HR' }
+        : { status: 'REJECTED', stage: null, decidedByUserId: req.user.id, decisionComment: input.comment, rejectedAt: now, rejectionReason: input.comment }),
+    },
+    include: requestInclude,
+  });
+  await createAuditLog(req.user.id, approved ? 'APPROVE' : 'REJECT', 'leave_requests', request.id, { status: 'PENDING', stage: 'MANAGER' },
+    { step: 'manager', decision: approved ? 'APPROVED' : 'REJECTED', comment: input.comment || null, employee: request.employee.employeeId }, req);
+  const who = `${request.employee.firstName} ${request.employee.lastName}`;
+  const range = `${fmt(request.startDate)} to ${fmt(request.endDate)}`;
+  if (approved) {
+    await notifyStage('HR', null, `${who}'s ${request.policy.name} (${range}) was approved by their manager and is waiting for HR`, { leaveRequestId: request.id }, req.user.id);
+    await notify(request.employee.userId, `Your manager approved your ${request.policy.name} (${range}). It now goes to HR for final approval.`, { leaveRequestId: request.id }, req);
+  } else {
+    await notify(request.employee.userId, `Your ${request.policy.name} (${range}) was rejected by your manager: ${input.comment}`, { leaveRequestId: request.id, status: 'REJECTED' }, req);
+  }
+  return updated;
+};
+
+// Requests where the caller is the first approver (their team)
+export const teamRequests = async (approverEmployeeId, { view = 'pending' } = {}) => {
+  const where = view === 'pending'
+    ? { approverEmployeeId, status: 'PENDING', stage: 'MANAGER' }
+    : { approverEmployeeId, OR: [{ managerDecision: { not: null } }, { status: { not: 'PENDING' } }] };
+  const requests = await prisma.leaveRequest.findMany({ where, include: requestInclude, orderBy: [{ startDate: view === 'pending' ? 'asc' : 'desc' }], take: 100 });
+  const pending = await prisma.leaveRequest.count({ where: { approverEmployeeId, status: 'PENDING', stage: 'MANAGER' } });
+  return { requests, pending };
+};
+
+export const listRequests = async ({ status, stage, departmentId, employeeId, policyId, from, to, search, page = 1, limit = 20 }) => {
   const where = {
     ...(status && { status }),
+    // stage HR also covers requests made before two-step approval existed (stage empty)
+    ...(stage && { status: 'PENDING', ...(stage === 'HR' ? { OR: [{ stage: 'HR' }, { stage: null }] } : { stage: { in: stage.split(',') } }) }),
     ...(employeeId && { employeeId }),
     ...(policyId && { policyId }),
     ...((from || to) && {
@@ -451,6 +561,7 @@ export const listRequests = async ({ status, departmentId, employeeId, policyId,
     prisma.leaveRequest.count({ where }),
     prisma.leaveRequest.groupBy({ by: ['status'], _count: true }),
   ]);
+  const stageCounts = Object.fromEntries((await prisma.leaveRequest.groupBy({ by: ['stage'], where: { status: 'PENDING' }, _count: true })).map((c) => [c.stage || 'HR', c._count]));
   // Who decided (login account email) for display
   const deciderIds = [...new Set(requests.map((r) => r.decidedByUserId).filter(Boolean))];
   const deciders = deciderIds.length ? await prisma.user.findMany({ where: { id: { in: deciderIds } }, select: { id: true, email: true } }) : [];
@@ -458,6 +569,7 @@ export const listRequests = async ({ status, departmentId, employeeId, policyId,
   return {
     requests: requests.map((r) => ({ ...r, decidedBy: r.decidedByUserId ? deciderBy.get(r.decidedByUserId) || null : null })),
     statusCounts: Object.fromEntries(counts.map((c) => [c.status, c._count])),
+    stageCounts,
     pagination: { total, page, limit, pages: Math.ceil(total / limit) },
   };
 };

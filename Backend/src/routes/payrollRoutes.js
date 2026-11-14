@@ -17,14 +17,17 @@ import express from 'express';
 import { authenticate, requirePermission } from '../middleware/auth.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { ValidationError } from '../utils/errors.js';
+import { guardEmployee } from '../utils/guards.js';
 import {
-  runPayroll, getRun, listRuns, adjustRecord, approveRun, reopenRun, markPaid, deleteDraft,
+  runPayroll, getRun, listRuns, adjustRecord, approveRun, reopenRun, markPaid, deleteDraft, submitRun, rejectRun, publishRun,
   myPayslips, getPayslip, saveBankDetails, yearlyReport,
 } from '../services/payrollService.js';
 
 const router = express.Router();
 const wrap = (fn) => async (req, res, next) => { try { await fn(req, res); } catch (e) { next(e); } };
 const view = requirePermission('payroll.view');
+// Only an Admin sees Admin users' pay (records, totals, exports, payslips, yearly figures)
+const viewer = (req) => ({ isAdmin: String(req.user.role).toUpperCase() === 'ADMIN' });
 const manage = requirePermission('payroll.manage');
 
 const csvCell = (v) => {
@@ -37,7 +40,7 @@ const toCsv = (rows) => `﻿${rows.map((r) => r.map(csvCell).join(',')).join('\r
 
 router.get('/runs', authenticate, view, wrap(async (req, res) => {
   const year = req.query.year ? parseInt(req.query.year, 10) : undefined;
-  res.json({ status: 'success', data: { runs: await listRuns({ year }) } });
+  res.json({ status: 'success', data: { runs: await listRuns({ year }, viewer(req)) } });
 }));
 
 router.post('/runs', authenticate, manage, wrap(async (req, res) => {
@@ -46,7 +49,25 @@ router.post('/runs', authenticate, manage, wrap(async (req, res) => {
 }));
 
 router.get('/runs/:id', authenticate, view, wrap(async (req, res) => {
-  res.json({ status: 'success', data: { run: await getRun(req.params.id) } });
+  res.json({ status: 'success', data: { run: await getRun(req.params.id, viewer(req)) } });
+}));
+
+// HR: send the prepared month to an Admin
+router.post('/runs/:id/submit', authenticate, requirePermission('payroll.submit'), wrap(async (req, res) => {
+  const run = await submitRun(req.params.id, req);
+  res.json({ status: 'success', message: 'Sent to an Admin for approval', data: { run: await getRun(run.id, viewer(req)) } });
+}));
+
+// Admin: send a submitted month back with the reason
+router.post('/runs/:id/send-back', authenticate, requirePermission('payroll.approve'), wrap(async (req, res) => {
+  const run = await rejectRun(req.params.id, req.body, req);
+  res.json({ status: 'success', message: 'Sent back for changes', data: { run } });
+}));
+
+// After approval: make payslips visible to employees
+router.post('/runs/:id/publish', authenticate, requirePermission('payroll.submit'), wrap(async (req, res) => {
+  const run = await publishRun(req.params.id, req);
+  res.json({ status: 'success', message: 'Payslips published', data: { run: await getRun(run.id, viewer(req)) } });
 }));
 
 router.post('/runs/:id/approve', authenticate, requirePermission('payroll.approve'), wrap(async (req, res) => {
@@ -70,7 +91,7 @@ router.delete('/runs/:id', authenticate, manage, wrap(async (req, res) => {
 }));
 
 router.get('/runs/:id/export', authenticate, view, wrap(async (req, res) => {
-  const run = await getRun(req.params.id);
+  const run = await getRun(req.params.id, viewer(req));
   const ym = `${run.year}-${String(run.month).padStart(2, '0')}`;
   let rows;
   if (req.query.type === 'bank') {
@@ -106,7 +127,7 @@ router.patch('/records/:id', authenticate, manage, wrap(async (req, res) => {
 }));
 
 router.get('/records/:id/payslip', authenticate, view, wrap(async (req, res) => {
-  res.json({ status: 'success', data: { payslip: await getPayslip(req.params.id, { isAdmin: true }) } });
+  res.json({ status: 'success', data: { payslip: await getPayslip(req.params.id, { isAdmin: true, adminViewer: viewer(req).isAdmin }) } });
 }));
 
 router.get('/payslips/my', authenticate, requirePermission('payroll.payslip.own'), wrap(async (req, res) => {
@@ -118,13 +139,13 @@ router.get('/payslips/my/:id', authenticate, requirePermission('payroll.payslip.
   res.json({ status: 'success', data: { payslip: await getPayslip(req.params.id, { requesterEmployeeId: req.user.employee?.id, isAdmin: false }) } });
 }));
 
-router.put('/employees/:id/bank', authenticate, manage, wrap(async (req, res) => {
+router.put('/employees/:id/bank', authenticate, manage, guardEmployee({ self: 'change the bank details on' }), wrap(async (req, res) => {
   res.json({ status: 'success', message: 'Bank details saved', data: { bank: await saveBankDetails(req.params.id, req.body, req) } });
 }));
 
 router.get('/reports/yearly', authenticate, view, wrap(async (req, res) => {
   const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-  res.json({ status: 'success', data: await yearlyReport(year) });
+  res.json({ status: 'success', data: await yearlyReport(year, viewer(req)) });
 }));
 
 export default router;

@@ -24,13 +24,16 @@ import { ValidationError } from '../utils/errors.js';
 import { can } from '../config/permissions.js';
 import {
   listEmployees, getEmployeeProfile, createEmployee, updateEmployee, deactivateEmployee,
-  reactivateEmployee, exitEmployee, deleteEmployeePermanently, saveSalaryStructure,
+  reactivateEmployee, exitEmployee, deleteEmployeePermanently, saveSalaryStructure, salaryHistory, decideSalaryRevision,
   approveEmployee, revokeEmployeeAccess, salaryTotals,
 } from '../services/employeeService.js';
 import {
   handleUpload, listDocuments, uploadDocument, getDocumentForDownload, deleteDocument,
 } from '../services/employeeDocumentService.js';
 import { exportEmployeesCsv, importEmployees } from '../services/employeeImportExportService.js';
+import { guardEmployee, redactSalary, canSeeSalaryOf, assertNotOwnRecord, isAdmin } from '../utils/guards.js';
+import prisma from '../config/prisma.js';
+import { createAuditLog } from '../middleware/auditMiddleware.js';
 
 const router = express.Router();
 
@@ -85,6 +88,7 @@ router.get('/', authenticate, requirePermission('employees.view'), wrap(async (r
     limit: int(req.query.limit, 10, 1, 200),
     ...readFilters(req.query),
   });
+  if (Array.isArray(data.employees)) data.employees = data.employees.map((e) => redactSalary(req, e));
   res.json({ status: 'success', data });
 }));
 
@@ -113,10 +117,16 @@ router.post('/import', authenticate, requirePermission('employees.import'), wrap
 // ---- single employee ----
 
 router.get('/:id', ...viewOne, wrap(async (req, res) => {
-  const employee = await getEmployeeProfile(req.params.id, { includeSalary: can(req.user.role, 'payroll.view') });
+  const target = await prisma.employee.findUnique({ where: { id: req.params.id }, select: { user: { select: { role: true } } } });
+  const includeSalary = canSeeSalaryOf(req, target?.user?.role);
+  const employee = await getEmployeeProfile(req.params.id, { includeSalary });
   if (employee.salaryStructure) employee.salaryTotals = salaryTotals(employee.salaryStructure);
+  // HR viewing salary data is sensitive: record it
+  if (includeSalary && !isAdmin(req) && req.user.employee?.id !== req.params.id) {
+    await createAuditLog(req.user.id, 'READ', 'salary_structures', req.params.id, null, { viewed: 'employee profile salary' }, req);
+  }
   // Shape kept as { data: employee } for existing pages
-  res.json({ status: 'success', data: employee });
+  res.json({ status: 'success', data: redactSalary(req, employee) });
 }));
 
 router.post('/', authenticate, requirePermission('employees.create'), wrap(async (req, res) => {
@@ -129,35 +139,47 @@ router.post('/', authenticate, requirePermission('employees.create'), wrap(async
   });
 }));
 
-router.put('/:id', authenticate, requirePermission('employees.update'), wrap(async (req, res) => {
+router.put('/:id', authenticate, requirePermission('employees.update'), guardEmployee(), wrap(async (req, res) => {
+  if (req.body && 'baseSalary' in req.body) assertNotOwnRecord(req, req.params.id, 'change the salary on');
   const { allowDuplicateName, ...body } = req.body || {};
   const employee = await updateEmployee(req.params.id, body, req, { allowDuplicateName: allowDuplicateName === true });
   res.json({ status: 'success', message: 'Employee updated', data: employee });
 }));
 
-router.post('/:id/deactivate', authenticate, requirePermission('employees.deactivate'), wrap(async (req, res) => {
+router.post('/:id/deactivate', authenticate, requirePermission('employees.deactivate'), guardEmployee({ self: 'deactivate, reactivate or exit' }), wrap(async (req, res) => {
   const employee = await deactivateEmployee(req.params.id, req.body, req);
   res.json({ status: 'success', message: 'Employee deactivated and login disabled', data: { employee } });
 }));
 
-router.post('/:id/reactivate', authenticate, requirePermission('employees.deactivate'), wrap(async (req, res) => {
+router.post('/:id/reactivate', authenticate, requirePermission('employees.deactivate'), guardEmployee({ self: 'deactivate, reactivate or exit' }), wrap(async (req, res) => {
   const employee = await reactivateEmployee(req.params.id, req.body, req);
   res.json({ status: 'success', message: 'Employee reactivated. Use "Approve login" to give them portal access again.', data: { employee } });
 }));
 
-router.post('/:id/exit', authenticate, requirePermission('employees.deactivate'), wrap(async (req, res) => {
+router.post('/:id/exit', authenticate, requirePermission('employees.deactivate'), guardEmployee({ self: 'deactivate, reactivate or exit' }), wrap(async (req, res) => {
   const employee = await exitEmployee(req.params.id, req.body, req);
   res.json({ status: 'success', message: 'Exit recorded and login disabled', data: { employee } });
 }));
 
-router.delete('/:id', authenticate, requirePermission('employees.deactivate'), wrap(async (req, res) => {
+router.delete('/:id', authenticate, requirePermission('employees.delete'), wrap(async (req, res) => {
   await deleteEmployeePermanently(req.params.id, req);
   res.json({ status: 'success', message: 'Employee record deleted permanently' });
 }));
 
-router.put('/:id/salary', authenticate, requirePermission('payroll.manage'), wrap(async (req, res) => {
+router.put('/:id/salary', authenticate, requirePermission('payroll.manage'), guardEmployee({ self: 'change the salary on' }), wrap(async (req, res) => {
   const data = await saveSalaryStructure(req.params.id, req.body, req);
-  res.json({ status: 'success', message: 'Salary structure saved', data });
+  res.json({ status: 'success', message: data.pendingApproval ? 'Sent to an Admin for approval (HR staff salary)' : 'Salary structure saved', data });
+}));
+
+// Salary history (every change, with its effective date)
+router.get('/:id/salary/history', authenticate, requirePermission('payroll.view'), guardEmployee(), wrap(async (req, res) => {
+  res.json({ status: 'success', data: { history: await salaryHistory(req.params.id) } });
+}));
+
+// Admin: approve / reject a pending salary change for an HR staff member
+router.post('/:id/salary/revisions/:revisionId/decision', authenticate, requirePermission('payroll.approve'), wrap(async (req, res) => {
+  const revision = await decideSalaryRevision(req.params.id, req.params.revisionId, req.body, req);
+  res.json({ status: 'success', message: `Salary change ${revision.status === 'APPLIED' ? 'approved' : 'rejected'}`, data: { revision } });
 }));
 
 // ---- documents ----
@@ -166,7 +188,7 @@ router.get('/:id/documents', ...viewOne, wrap(async (req, res) => {
   res.json({ status: 'success', data: { documents: await listDocuments(req.params.id) } });
 }));
 
-router.post('/:id/documents', authenticate, requirePermission('employees.update'), handleUpload, wrap(async (req, res) => {
+router.post('/:id/documents', authenticate, requirePermission('employees.update'), guardEmployee(), handleUpload, wrap(async (req, res) => {
   const document = await uploadDocument(req.params.id, req.file, req.body, req);
   res.status(201).json({ status: 'success', message: 'Document uploaded', data: { document } });
 }));
@@ -180,14 +202,14 @@ router.get('/:id/documents/:docId/download', ...viewOne, wrap(async (req, res) =
   stream.pipe(res);
 }));
 
-router.delete('/:id/documents/:docId', authenticate, requirePermission('employees.update'), wrap(async (req, res) => {
+router.delete('/:id/documents/:docId', authenticate, requirePermission('employees.update'), guardEmployee(), wrap(async (req, res) => {
   await deleteDocument(req.params.id, req.params.docId, req);
   res.json({ status: 'success', message: 'Document deleted' });
 }));
 
 // ---- login ----
 
-router.post('/:id/approve', authenticate, requirePermission('users.manage'), wrap(async (req, res) => {
+router.post('/:id/approve', authenticate, requirePermission('users.approveLogin'), guardEmployee({ self: 'approve the login on' }), wrap(async (req, res) => {
   const result = await approveEmployee(req.params.id, req);
   res.json({
     status: 'success',
@@ -198,7 +220,7 @@ router.post('/:id/approve', authenticate, requirePermission('users.manage'), wra
   });
 }));
 
-router.post('/:id/revoke-access', authenticate, requirePermission('users.manage'), wrap(async (req, res) => {
+router.post('/:id/revoke-access', authenticate, requirePermission('users.approveLogin'), guardEmployee({ self: 'revoke the login on' }), wrap(async (req, res) => {
   await revokeEmployeeAccess(req.params.id, req);
   res.json({ status: 'success', message: 'Portal access revoked' });
 }));

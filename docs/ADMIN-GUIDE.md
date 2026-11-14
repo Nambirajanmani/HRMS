@@ -47,8 +47,11 @@ For the people who run HR administration in HRMS. Sign in at **`/admin/login`**.
 
 ## Leave
 
+- **Who approves what:** requests go to the employee's **manager first**, then **HR** gives the final decision. Requests from people without a manager, and Managers' own leave, go straight to HR.
+- **HR staff leave:** the **Waiting for Admin** view holds HR staff's own leave; only an Admin can decide it.
+- **Skipping the manager step:** an Admin can decide a request still with the manager, with a comment. It is recorded as an override.
 - **Requests:** approve or reject. Rejecting needs a comment, which the employee sees.
-  - **Override** allows going below zero balance, with a reason.
+  - **Override** changes an earlier decision, or allows going below zero balance, with a reason. This is Admin only.
 - **Calendar:** who is away, by month.
 - **Balances:**
   - **Allocate** gives everyone their yearly leave: pro-rated for joiners, plus carry-forward.
@@ -65,12 +68,25 @@ For the people who run HR administration in HRMS. Sign in at **`/admin/login`**.
    - each person's paid days and loss-of-pay days
    - warnings, such as no salary, no attendance at all, or missing check-outs
 3. **Adjust** a person's bonus or extra deduction if needed, with a note. Recalculate after fixing attendance or leave; adjustments are kept.
-4. **Approve & lock.** Employees can now see their payslip and are notified. Attendance and leave in that month are locked.
-5. **Export the bank file** and make the transfers, then **Mark paid**.
+4. **Approve & lock.** Attendance and leave in that month are locked.
+   - When HR prepared the month, it arrives as **Waiting for Admin approval**.
+   - **Approve**, or **Send back** with a reason HR will see.
+5. **Publish payslips.** Employees only see their payslips after this, and are notified. HR usually does it after your approval.
+6. **Export the bank file** and make the transfers, then **Mark paid**.
 
 **Reopen** an approved month only to fix a mistake; it needs a reason. A paid month can't be reopened.
 
 **Payslips** open from the run. **Print / Save as PDF** gives a clean one-page payslip.
+
+**HR staff salary changes:** when HR changes the salary of another HR person, the change waits on that employee's **Salary** tab. **Approve** or **Reject** it there.
+
+## Working with HR and Managers
+
+- **Roles:** give someone the **HR** or **Manager** role under **Users & Roles**.
+  - **HR** runs day-to-day HR work; see the HR guide.
+  - **Managers** approve their team's leave first; see the Manager guide.
+- **What waits for you:** HR staff's own leave, attendance corrections and salary changes; final payroll approval; overrides.
+- **What HR can't see:** HR only sees their own actions in the audit log, and never sees Admin users' pay.
 
 ## Reports
 

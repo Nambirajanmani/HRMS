@@ -220,7 +220,7 @@ const payroll = {
   permission: 'payroll.view',
   filters: ['year', 'month', 'departmentId'],
   async defaults() { return { year: Number((await today()).slice(0, 4)) }; },
-  async run(input) {
+  async run(input, viewer = {}) {
     const f = parse(z.object({
       year,
       month: z.coerce.number().int().min(1).max(12).optional().or(z.literal('').transform(() => undefined)),
@@ -230,6 +230,8 @@ const payroll = {
       where: {
         payrollRun: { year: f.year, ...(f.month && { month: f.month }), status: { in: ['APPROVED', 'PAID'] } },
         ...(f.departmentId && { employee: { departmentId: f.departmentId } }),
+        // Only an Admin sees Admin users' pay
+        ...(!viewer.isAdmin && { NOT: { employee: { user: { role: 'ADMIN' } } } }),
       },
       include: {
         payrollRun: { select: { month: true, year: true, status: true } },
@@ -263,7 +265,116 @@ const payroll = {
   },
 };
 
-export const REPORTS = { headcount, 'joiners-exits': joinersExits, attendance, leave, payroll };
+const EXIT_LABEL = { RESIGNATION: 'Resignation', TERMINATION: 'Termination', RETIREMENT: 'Retirement', END_OF_CONTRACT: 'End of contract', OTHER: 'Other' };
+// "RESIGNATION: moving city" (older exits) or exitType + reason (offboarding)
+const exitParts = (e) => {
+  const m = /^([A-Z_]+):\s*(.*)$/.exec(e.terminationReason || '');
+  const type = e.exitType || (m ? m[1] : null);
+  return { type: EXIT_LABEL[type] || (type ? labelOf(type) : 'Not recorded'), reason: m ? m[2] : (e.terminationReason || '') };
+};
+
+const attrition = {
+  title: 'Attrition',
+  description: 'Exits by month, department and reason, with the monthly attrition rate.',
+  permission: 'reports.view',
+  filters: ['from', 'to', 'departmentId'],
+  async defaults() {
+    const t = await today();
+    return { from: await financialYearStart(t), to: t };
+  },
+  async run(input) {
+    const f = parse(z.object({ from: ymd, to: ymd, departmentId: id }).refine((v) => v.from <= v.to, { message: '"From" must be on or before "To"', path: ['to'] }), input);
+    const dept = f.departmentId ? { departmentId: f.departmentId } : {};
+    const exits = await prisma.employee.findMany({
+      where: { ...dept, terminationDate: { gte: dayKey(f.from), lte: dayKey(f.to) } },
+      include: employeeInclude,
+      orderBy: { terminationDate: 'asc' },
+    });
+    const rows = exits.map((e) => {
+      const { type, reason } = exitParts(e);
+      const months = Math.max(0, Math.round((e.terminationDate - e.hireDate) / (30.44 * 86400000)));
+      return {
+        month: ymdOf(e.terminationDate).slice(0, 7), date: ymdOf(e.terminationDate), employeeId: e.employeeId, name: name(e),
+        department: e.department?.name || '', designation: e.position?.title || '', exitType: type, reason, tenureMonths: months,
+      };
+    });
+    // Monthly rate: exits in the month / headcount at the start of that month
+    const months = [];
+    for (let m = f.from.slice(0, 7); m <= f.to.slice(0, 7);) {
+      months.push(m);
+      const [yy, mm] = m.split('-').map(Number);
+      m = `${mm === 12 ? yy + 1 : yy}-${String(mm === 12 ? 1 : mm + 1).padStart(2, '0')}`;
+    }
+    const monthly = [];
+    for (const m of months) {
+      const start = dayKey(`${m}-01`);
+      const head = await prisma.employee.count({ where: { ...dept, hireDate: { lt: start }, OR: [{ terminationDate: null }, { terminationDate: { gte: start } }] } });
+      const n = rows.filter((r) => r.month === m).length;
+      monthly.push({ m, n, rate: head ? round2((n / head) * 100) : null });
+    }
+    const byType = {};
+    rows.forEach((r) => { byType[r.exitType] = (byType[r.exitType] || 0) + 1; });
+    const startHead = await prisma.employee.count({ where: { ...dept, hireDate: { lt: dayKey(f.from) }, OR: [{ terminationDate: null }, { terminationDate: { gte: dayKey(f.from) } }] } });
+    return {
+      note: monthly.length ? `Monthly attrition: ${monthly.map((x) => `${x.m} ${x.n} exit(s)${x.rate === null ? '' : ` (${x.rate}%)`}`).join(' · ')}` : null,
+      columns: [
+        { key: 'date', label: 'Exit date', type: 'date' }, { key: 'employeeId', label: 'Employee ID' }, { key: 'name', label: 'Name' },
+        { key: 'department', label: 'Department' }, { key: 'designation', label: 'Designation' }, { key: 'exitType', label: 'Exit type' },
+        { key: 'reason', label: 'Reason' }, { key: 'tenureMonths', label: 'Tenure (months)', type: 'number' },
+      ],
+      rows,
+      summary: [
+        { label: 'Exits', value: rows.length },
+        { label: 'Attrition rate', value: startHead ? `${round2((rows.length / startHead) * 100)}%` : '—', hint: 'exits ÷ headcount at the start of the period' },
+        { label: 'Average tenure (months)', value: rows.length ? round2(rows.reduce((t, r) => t + r.tenureMonths, 0) / rows.length) : '—' },
+        ...Object.entries(byType).map(([label, value]) => ({ label, value })),
+      ],
+    };
+  },
+};
+
+const probationDocuments = {
+  title: 'Probation & documents',
+  description: 'Probations ending soon or overdue, documents expiring or expired, and employees with no documents.',
+  permission: 'reports.view',
+  filters: ['days', 'departmentId'],
+  async defaults() { return { days: 30 }; },
+  async run(input) {
+    const f = parse(z.object({ days: z.coerce.number().int().min(1).max(365).default(30), departmentId: id }), input);
+    const t = await today();
+    const until = dayKey(new Date(dayKey(t).getTime() + f.days * 86400000).toISOString().slice(0, 10));
+    const dept = f.departmentId ? { departmentId: f.departmentId } : {};
+    const working = { employmentStatus: { in: WORKING } };
+    const [probation, docs, noDocs] = await Promise.all([
+      prisma.employee.findMany({ where: { ...dept, employmentStatus: 'PROBATION', probationEndDate: { lte: until } }, include: employeeInclude, orderBy: { probationEndDate: 'asc' } }),
+      prisma.document.findMany({
+        where: { expiresAt: { lte: until }, employee: { ...working, ...dept } },
+        select: { title: true, expiresAt: true, employee: { include: employeeInclude } }, orderBy: { expiresAt: 'asc' },
+      }),
+      prisma.employee.findMany({ where: { ...working, ...dept, documents: { none: {} } }, include: employeeInclude, orderBy: { firstName: 'asc' } }),
+    ]);
+    const base = (e) => ({ employeeId: e.employeeId, name: name(e), department: e.department?.name || '', manager: e.manager ? name(e.manager) : '' });
+    const rows = [
+      ...probation.map((e) => ({ item: ymdOf(e.probationEndDate) < t ? 'Probation overdue' : 'Probation ending', date: ymdOf(e.probationEndDate), detail: `Joined ${ymdOf(e.hireDate)}`, ...base(e) })),
+      ...docs.map((d) => ({ item: ymdOf(d.expiresAt) < t ? 'Document expired' : 'Document expiring', date: ymdOf(d.expiresAt), detail: d.title, ...base(d.employee) })),
+      ...noDocs.map((e) => ({ item: 'No documents on file', date: null, detail: '', ...base(e) })),
+    ];
+    return {
+      columns: [
+        { key: 'item', label: 'Item' }, { key: 'date', label: 'Date', type: 'date' }, { key: 'employeeId', label: 'Employee ID' },
+        { key: 'name', label: 'Name' }, { key: 'department', label: 'Department' }, { key: 'manager', label: 'Reports to' }, { key: 'detail', label: 'Detail' },
+      ],
+      rows,
+      summary: [
+        { label: 'Probations ending / overdue', value: probation.length },
+        { label: 'Documents expiring / expired', value: docs.length },
+        { label: 'Employees with no documents', value: noDocs.length },
+      ],
+    };
+  },
+};
+
+export const REPORTS = { headcount, 'joiners-exits': joinersExits, attrition, attendance, leave, payroll, 'probation-documents': probationDocuments };
 
 const getReport = (key, permissions) => {
   const report = REPORTS[key];
@@ -278,10 +389,10 @@ export const listReports = async (permissions) => Promise.all(
     .map(async ([key, r]) => ({ key, title: r.title, description: r.description, filters: r.filters, defaults: r.defaults ? await r.defaults() : {} })),
 );
 
-export const runReport = async (key, filters, permissions) => {
+export const runReport = async (key, filters, permissions, viewer = {}) => {
   const report = getReport(key, permissions);
   const merged = { ...(report.defaults ? await report.defaults() : {}), ...Object.fromEntries(Object.entries(filters || {}).filter(([, v]) => v !== '' && v !== undefined)) };
-  const result = await report.run(merged);
+  const result = await report.run(merged, viewer);
   const currency = await getSetting('company.currency');
   return { key, title: report.title, filters: merged, currency, generatedAt: new Date().toISOString(), ...result };
 };

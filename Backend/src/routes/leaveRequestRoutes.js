@@ -14,7 +14,7 @@ import { authenticate, requirePermission } from '../middleware/auth.js';
 import { can } from '../config/permissions.js';
 import { AuthorizationError, NotFoundError, ValidationError } from '../utils/errors.js';
 import {
-  listRequests, myRequests, leaveCalendar, createRequest, decideRequest, cancelRequest,
+  listRequests, myRequests, leaveCalendar, createRequest, decideRequest, cancelRequest, teamRequests,
 } from '../services/leaveService.js';
 
 const router = express.Router();
@@ -42,6 +42,10 @@ const readFilters = (q) => {
     }
   }
   if (q.search?.trim()) f.search = q.search.trim();
+  if (q.stage) {
+    if (!String(q.stage).split(',').every((s) => ['MANAGER', 'HR', 'ADMIN'].includes(s))) throw new ValidationError('Invalid stage', null, 'INVALID_FILTER');
+    f.stage = String(q.stage);
+  }
   return f;
 };
 
@@ -55,6 +59,13 @@ router.get('/', authenticate, requirePermission('leave.view'), wrap(async (req, 
 router.get('/my-history', authenticate, requirePermission('leave.view.own'), wrap(async (req, res) => {
   if (!req.user.employee?.id) return res.json({ status: 'success', data: { requests: [] } });
   res.json({ status: 'success', data: { requests: await myRequests(req.user.employee.id) } });
+}));
+
+// Requests where the caller is the first approver (their direct reports)
+router.get('/team', authenticate, requirePermission('leave.approve.team'), wrap(async (req, res) => {
+  if (!req.user.employee?.id) return res.json({ status: 'success', data: { requests: [], pending: 0 } });
+  const view = req.query.view === 'history' ? 'history' : 'pending';
+  res.json({ status: 'success', data: await teamRequests(req.user.employee.id, { view }) });
 }));
 
 router.get('/calendar', authenticate, requirePermission('leave.view'), wrap(async (req, res) => {
@@ -88,10 +99,12 @@ const decide = wrap(async (req, res) => {
   // legacy body { action: 'APPROVE'|'REJECT', comments }
   const body = { ...req.body, comment: req.body?.comment ?? req.body?.comments ?? req.body?.rejectionReason };
   const request = await decideRequest(req.params.id, body, req);
-  res.json({ status: 'success', message: `Leave ${request.status.toLowerCase()}`, data: { request } });
+  const message = request.status === 'PENDING' && request.stage === 'HR' ? 'Approved by manager; sent to HR for final approval' : `Leave ${request.status.toLowerCase()}`;
+  res.json({ status: 'success', message, data: { request } });
 });
-router.post('/:id/decision', authenticate, requirePermission('leave.approve'), decide);
-router.post('/:id/approve-reject', authenticate, requirePermission('leave.approve'), decide);
+// Managers may decide their team's first step; the service checks who may act at each stage
+router.post('/:id/decision', authenticate, requirePermission('leave.approve', 'leave.approve.team'), decide);
+router.post('/:id/approve-reject', authenticate, requirePermission('leave.approve', 'leave.approve.team'), decide);
 
 const cancel = wrap(async (req, res) => {
   const request = await cancelRequest(req.params.id, req.body, req, { isAdmin: can(req.user.role, 'leave.approve') });

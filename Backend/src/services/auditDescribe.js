@@ -16,6 +16,13 @@ export const RESOURCE_LABELS = {
   payroll_records: 'payslip',
   documents: 'document',
   employee_documents: 'employee document',
+  checklists: 'checklist',
+  job_postings: 'job opening',
+  candidates: 'candidate',
+  interviews: 'interview',
+  attendance_requests: 'attendance correction request',
+  reports: 'report',
+  audit_logs: 'audit log',
 };
 
 const VERBS = {
@@ -62,7 +69,7 @@ export const resolveSubjects = async (prisma, logs) => {
   const person = (e) => (e ? `${e.firstName} ${e.lastName}` : null);
   const nameSel = { firstName: true, lastName: true };
   const [employees, users, departments, positions, leave, holidays] = await Promise.all([
-    prisma.employee.findMany({ where: { id: { in: ids('employees') } }, select: { id: true, ...nameSel } }),
+    prisma.employee.findMany({ where: { id: { in: [...ids('employees'), ...ids('checklists'), ...ids('salary_structures')] } }, select: { id: true, ...nameSel } }),
     prisma.user.findMany({ where: { id: { in: ids('users') } }, select: { id: true, email: true, employee: { select: nameSel } } }),
     prisma.department.findMany({ where: { id: { in: ids('departments') } }, select: { id: true, name: true } }),
     prisma.position.findMany({ where: { id: { in: ids('positions') } }, select: { id: true, title: true } }),

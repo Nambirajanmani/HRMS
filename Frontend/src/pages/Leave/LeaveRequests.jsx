@@ -11,6 +11,8 @@ import Pagination from '../../components/UI/Pagination'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import LeaveCalendarTab from './LeaveCalendarTab'
 import LeaveBalancesTab from './LeaveBalancesTab'
+import LeaveTypesTab from '../Settings/LeaveTypesTab'
+import HolidaysTab from '../Settings/HolidaysTab'
 
 const STATUS = {
   PENDING: ['warning', 'Pending'], APPROVED: ['success', 'Approved'],
@@ -21,12 +23,14 @@ const fmt = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric
 const range = (r) => (r.startDate.slice(0, 10) === r.endDate.slice(0, 10) ? fmt(r.startDate) : `${fmt(r.startDate)} – ${fmt(r.endDate)}`)
 
 const LeaveRequests = () => {
-  const { can } = useAuth()
+  const { can, user } = useAuth()
+  const isAdmin = (user?.role || '').toUpperCase() === 'ADMIN'
   const canDecide = can('leave.approve')
+  const canOverride = can('leave.override') // changing a decision / negative balance: Admin only
   const queryClient = useQueryClient()
 
   const [tab, setTab] = useState('requests')
-  const [status, setStatus] = useState('PENDING')
+  const [status, setStatus] = useState('STAGE:HR') // 'STAGE:<stage>' = pending at that approval step
   const [departmentId, setDepartmentId] = useState('')
   const [policyId, setPolicyId] = useState('')
   const [from, setFrom] = useState('')
@@ -46,11 +50,13 @@ const LeaveRequests = () => {
   const departments = deptRes?.data?.departments || []
   const policies = polRes?.data?.policies || []
 
-  const params = { status, departmentId, policyId, from, to, search: debouncedSearch.trim(), page, limit: 20 }
+  const stageView = status.startsWith('STAGE:') ? status.slice(6) : null
+  const params = { ...(stageView ? { stage: stageView } : { status }), departmentId, policyId, from, to, search: debouncedSearch.trim(), page, limit: 20 }
   const { data, isLoading, error } = useQuery(['leave', 'requests', params], () => leaveAPI.getRequests(params), { enabled: tab === 'requests', keepPreviousData: true })
   const requests = data?.data?.requests || []
   const pagination = data?.data?.pagination
   const counts = data?.data?.statusCounts || {}
+  const stageCounts = data?.data?.stageCounts || {}
 
   const { data: empRes } = useQuery(['employees', 'leave-apply'], () => employeeAPI.getAll({ limit: 200, employmentStatus: 'WORKING' }), { enabled: applyOpen })
   const employees = empRes?.data?.employees || []
@@ -74,7 +80,8 @@ const LeaveRequests = () => {
 
   const openDecision = (request, action) => { setDecision({ request, action }); setAllowNegative(false); setNeedsNegative(false) }
   const isOverride = decision && decision.request.status !== 'PENDING'
-  const commentRequired = decision && (isOverride || decision.action === 'REJECT')
+  const skipsManager = decision && decision.request.status === 'PENDING' && decision.request.stage === 'MANAGER'
+  const commentRequired = decision && (isOverride || skipsManager || decision.action === 'REJECT')
   const filterChange = (setter) => (e) => { setter(e.target.value); setPage(1) }
 
   return (
@@ -93,7 +100,7 @@ const LeaveRequests = () => {
 
       <div className="border-b border-gray-200">
         <nav className="flex gap-6" aria-label="Leave sections">
-          {[['requests', `Requests${counts.PENDING ? ` (${counts.PENDING} pending)` : ''}`], ['calendar', 'Calendar'], ['balances', 'Balances']].map(([k, v]) => (
+          {[['requests', `Requests${counts.PENDING ? ` (${counts.PENDING} pending)` : ''}`], ['calendar', 'Calendar'], ['balances', 'Balances'], ...(can('leave.policies.manage') ? [['types', 'Leave types']] : []), ...(can('holidays.manage') ? [['holidays', 'Holidays']] : [])].map(([k, v]) => (
             <button key={k} type="button" onClick={() => setTab(k)}
               className={`py-2 text-sm border-b-2 -mb-px ${tab === k ? 'border-indigo-600 text-indigo-700 font-medium' : 'border-transparent text-gray-600 hover:text-gray-900'}`}>
               {v}
@@ -104,14 +111,16 @@ const LeaveRequests = () => {
 
       {tab === 'calendar' && <LeaveCalendarTab departments={departments} />}
       {tab === 'balances' && <LeaveBalancesTab departments={departments} canManage={can('leave.balances.manage')} />}
+      {tab === 'types' && <div className="bg-white rounded-lg border border-gray-200 shadow-sm p-5"><LeaveTypesTab canEdit={can('leave.policies.manage')} /></div>}
+      {tab === 'holidays' && <div className="bg-white rounded-lg border border-gray-200 shadow-sm p-5"><HolidaysTab canEdit={can('holidays.manage')} /></div>}
 
       {tab === 'requests' && (
         <>
           <div className="flex flex-wrap gap-2">
-            {[['PENDING', 'Pending'], ['APPROVED', 'Approved'], ['REJECTED', 'Rejected'], ['CANCELLED', 'Cancelled'], ['', 'All']].map(([k, v]) => (
+            {[['STAGE:HR', 'Waiting for HR'], ['STAGE:MANAGER', 'With managers'], ...(isAdmin ? [['STAGE:ADMIN', 'Waiting for Admin']] : []), ['APPROVED', 'Approved'], ['REJECTED', 'Rejected'], ['CANCELLED', 'Cancelled'], ['', 'All']].map(([k, v]) => (
               <button key={k || 'all'} type="button" onClick={() => { setStatus(k); setPage(1) }}
                 className={`px-3 py-1.5 rounded-full text-sm border ${status === k ? 'bg-indigo-600 border-indigo-600 text-white' : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'}`}>
-                {v}{k && counts[k] ? ` (${counts[k]})` : ''}
+                {v}{k.startsWith('STAGE:') ? (stageCounts[k.slice(6)] ? ` (${stageCounts[k.slice(6)]})` : '') : k && counts[k] ? ` (${counts[k]})` : ''}
               </button>
             ))}
           </div>
@@ -166,20 +175,31 @@ const LeaveRequests = () => {
                                 <td className="px-4 py-3 text-gray-700 max-w-xs"><p className="line-clamp-2" title={r.reason}>{r.reason}</p></td>
                                 <td className="px-4 py-3">
                                   <Badge variant={variant} size="sm">{label}{r.overridden ? ' (overridden)' : ''}</Badge>
+                                  {r.status === 'PENDING' && (
+                                    <div className="text-xs text-gray-600 mt-1">
+                                      {r.stage === 'MANAGER' ? `Waiting for ${r.approver ? `${r.approver.firstName} ${r.approver.lastName}` : 'the manager'}` : r.stage === 'ADMIN' ? 'Waiting for an Admin' : 'Waiting for HR'}
+                                    </div>
+                                  )}
+                                  {r.managerDecision && (
+                                    <div className="text-xs text-gray-500 mt-0.5">Manager {r.managerDecision.toLowerCase()}{r.managerComment ? `: “${r.managerComment}”` : ''}</div>
+                                  )}
                                   {r.decidedBy && <div className="text-xs text-gray-500 mt-1">by {r.decidedBy}</div>}
                                   {(r.decisionComment || r.cancellationReason) && <div className="text-xs text-gray-500 mt-0.5 max-w-[14rem]">“{r.decisionComment || r.cancellationReason}”</div>}
                                 </td>
                                 {canDecide && (
                                   <td className="px-4 py-3 text-right whitespace-nowrap">
                                     <div className="flex flex-col items-end gap-1">
-                                      {r.status === 'PENDING' && (
+                                      {r.status === 'PENDING' && r.stage === 'MANAGER' && !canOverride && <span className="text-xs text-gray-400">Manager decides first</span>}
+                                      {r.status === 'PENDING' && r.stage === 'ADMIN' && !isAdmin && <span className="text-xs text-gray-400">An Admin decides</span>}
+                                      {r.status === 'PENDING' && r.employee?.userId === user?.id && <span className="text-xs text-gray-400">Your own request</span>}
+                                      {r.status === 'PENDING' && r.employee?.userId !== user?.id && (r.stage === 'HR' || !r.stage || (r.stage === 'ADMIN' && isAdmin) || (r.stage === 'MANAGER' && canOverride)) && (
                                         <div className="flex gap-2">
                                           <button type="button" onClick={() => openDecision(r, 'APPROVE')} className="px-2.5 py-1 text-xs rounded-md bg-green-600 text-white hover:bg-green-700">Approve</button>
                                           <button type="button" onClick={() => openDecision(r, 'REJECT')} className="px-2.5 py-1 text-xs rounded-md border border-red-300 text-red-700 hover:bg-red-50">Reject</button>
                                         </div>
                                       )}
-                                      {r.status === 'APPROVED' && <button type="button" onClick={() => openDecision(r, 'REJECT')} className="text-xs text-red-700 hover:text-red-900">Override: reject</button>}
-                                      {r.status === 'REJECTED' && <button type="button" onClick={() => openDecision(r, 'APPROVE')} className="text-xs text-green-700 hover:text-green-900">Override: approve</button>}
+                                      {r.status === 'APPROVED' && canOverride && <button type="button" onClick={() => openDecision(r, 'REJECT')} className="text-xs text-red-700 hover:text-red-900">Override: reject</button>}
+                                      {r.status === 'REJECTED' && canOverride && <button type="button" onClick={() => openDecision(r, 'APPROVE')} className="text-xs text-green-700 hover:text-green-900">Override: approve</button>}
                                       {['PENDING', 'APPROVED'].includes(r.status) && <button type="button" onClick={() => setCancelling(r)} className="text-xs text-gray-500 hover:text-gray-800">Cancel</button>}
                                     </div>
                                   </td>
@@ -227,7 +247,7 @@ const LeaveRequests = () => {
               <textarea id="dec-comment" name="comment" rows={3} required={commentRequired} minLength={commentRequired ? 3 : undefined} maxLength={500}
                 placeholder="Shown to the employee" className={`${inputClass} w-full`} />
             </div>
-            {needsNegative && decision.action === 'APPROVE' && (
+            {needsNegative && canOverride && decision.action === 'APPROVE' && (
               <label className="flex items-start gap-2 text-sm text-gray-700">
                 <input type="checkbox" checked={allowNegative} onChange={(e) => setAllowNegative(e.target.checked)} className="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600" />
                 Approve anyway and let the balance go negative

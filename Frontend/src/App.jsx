@@ -26,7 +26,10 @@ import JobApplications from './pages/JobApplications/JobApplications';
 import Interviews from './pages/Interviews/Interviews';
 import TrainingPrograms from './pages/Training/TrainingPrograms';
 import TrainingRecords from './pages/Training/TrainingRecords';
-import OnboardingTasks from './pages/Onboarding/OnboardingTasks';
+import Lifecycle from './pages/Lifecycle/Lifecycle';
+import OrgChart from './pages/Org/OrgChart';
+import TeamLeave from './pages/Leave/TeamLeave';
+import Recruitment from './pages/Recruitment/Recruitment';
 import Documents from './pages/Documents/Documents';
 import AuditLog from './pages/Audit/AuditLog';
 import Notifications from './pages/Notifications/Notifications';
@@ -87,7 +90,7 @@ function App() {
           <Route 
             path="/dashboard" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
+              <ProtectedRoute permission={'dashboard.view'}>
                 <Dashboard />
               </ProtectedRoute>
             } 
@@ -106,7 +109,7 @@ function App() {
           <Route 
             path="/employees" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
+              <ProtectedRoute permission={'employees.view'}>
                 <Employees />
               </ProtectedRoute>
             } 
@@ -114,7 +117,7 @@ function App() {
           <Route 
             path="/employees/create" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr']}>
+              <ProtectedRoute permission={'employees.create'}>
                 <CreateEmployee />
               </ProtectedRoute>
             } 
@@ -122,7 +125,7 @@ function App() {
           <Route 
             path="/employees/:id" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute permission={['employees.view', 'employees.view.self']}>
                 <EmployeeDetail />
               </ProtectedRoute>
             } 
@@ -130,7 +133,7 @@ function App() {
           <Route
             path="/employees/:id/edit"
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr']}>
+              <ProtectedRoute permission={'employees.update'}>
                 <EditEmployee />
               </ProtectedRoute>
             }
@@ -138,7 +141,7 @@ function App() {
           <Route
             path="/departments"
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
+              <ProtectedRoute permission={'departments.view'}>
                 <Departments />
               </ProtectedRoute>
             } 
@@ -146,7 +149,7 @@ function App() {
           <Route
             path="/departments/:id"
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager']}>
+              <ProtectedRoute permission={'departments.view'}>
                 <DepartmentDetail />
               </ProtectedRoute>
             }
@@ -154,7 +157,7 @@ function App() {
           <Route
             path="/user/time"
             element={ 
-              <ProtectedRoute requiredRoles={['employee']}>
+              <ProtectedRoute permission={'attendance.checkin.self'}>
                 <Time />
               </ProtectedRoute>
             } 
@@ -164,7 +167,7 @@ function App() {
           <Route 
             path="/attendance" 
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'attendance.view'}>
                 <Attendance />
               </ProtectedRoute>
             } 
@@ -172,7 +175,7 @@ function App() {
           <Route 
             path="/leave" 
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'leave.view'}>
                 <LeaveRequests />
               </ProtectedRoute>
             } 
@@ -181,7 +184,7 @@ function App() {
           <Route 
             path="/payroll" 
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'payroll.view'}>
                 <Payroll />
               </ProtectedRoute>
             } 
@@ -189,7 +192,7 @@ function App() {
           <Route 
             path="/performance" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <Performance />
               </ProtectedRoute>
             } 
@@ -197,17 +200,41 @@ function App() {
           <Route
             path="/reports"
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'reports.view'}>
                 <Reports />
               </ProtectedRoute>
             }
           />
           {/* The old analytics page showed sample data; reports replace it */}
+          <Route
+            path="/recruitment"
+            element={
+              <ProtectedRoute permission={'recruitment.view'}>
+                <Recruitment />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/team/leave"
+            element={
+              <ProtectedRoute permission={'leave.approve.team'}>
+                <TeamLeave />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/org-chart"
+            element={
+              <ProtectedRoute permission={'employees.view'}>
+                <OrgChart />
+              </ProtectedRoute>
+            }
+          />
           <Route path="/analytics" element={<Navigate to="/reports" replace />} />
           <Route
             path="/audit-log"
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'audit.view'}>
                 <AuditLog />
               </ProtectedRoute>
             }
@@ -223,7 +250,7 @@ function App() {
           <Route
             path="/users"
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'users.view'}>
                 <Users />
               </ProtectedRoute>
             }
@@ -231,7 +258,7 @@ function App() {
           <Route 
             path="/settings" 
             element={
-              <ProtectedRoute requiredRoles={['admin']}>
+              <ProtectedRoute permission={'settings.view'}>
                 <Settings />
               </ProtectedRoute>
             } 
@@ -239,7 +266,7 @@ function App() {
           <Route 
             path="/job-postings" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <JobPostings />
               </ProtectedRoute>
             } 
@@ -247,7 +274,7 @@ function App() {
           <Route 
             path="/job-applications" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <JobApplications />
               </ProtectedRoute>
             } 
@@ -255,7 +282,7 @@ function App() {
           <Route 
             path="/interviews" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <Interviews />
               </ProtectedRoute>
             } 
@@ -263,7 +290,7 @@ function App() {
           <Route 
             path="/training" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <TrainingPrograms />
               </ProtectedRoute>
             } 
@@ -271,7 +298,7 @@ function App() {
           <Route 
             path="/training-records" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <TrainingRecords />
               </ProtectedRoute>
             } 
@@ -279,15 +306,15 @@ function App() {
           <Route 
             path="/onboarding" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'employee']}>
-                <OnboardingTasks />
+              <ProtectedRoute permission={'employees.view'}>
+                <Lifecycle />
               </ProtectedRoute>
             } 
           />
           <Route 
             path="/documents" 
             element={
-              <ProtectedRoute requiredRoles={['admin', 'hr', 'manager', 'employee']}>
+              <ProtectedRoute requiredRoles={['admin']}>
                 <Documents />
               </ProtectedRoute>
             } 
@@ -295,7 +322,7 @@ function App() {
           <Route 
             path="/user/leave" 
             element={  
-              <ProtectedRoute requiredRoles={['employee']}>
+              <ProtectedRoute permission={'leave.request'}>
                 <EmployeeLeaveRequest />
               </ProtectedRoute>
             } 
@@ -303,7 +330,7 @@ function App() {
           <Route
             path="/user/payslips"
             element={
-              <ProtectedRoute requiredRoles={['employee']}>
+              <ProtectedRoute permission={'payroll.payslip.own'}>
                 <EmployeePayslips />
               </ProtectedRoute>
             }

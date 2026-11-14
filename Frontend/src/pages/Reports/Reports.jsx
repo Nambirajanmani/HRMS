@@ -66,6 +66,12 @@ const Filter = ({ name, value, onChange, departments, policies }) => {
           {Array.from({ length: 6 }, (_, i) => thisYear + 1 - i).map((y) => <option key={y} value={y}>{y}</option>)}
         </select>
       ))
+    case 'days':
+      return label('Within the next', (
+        <select className={inputClass} value={value || 30} onChange={(e) => set(e.target.value)}>
+          {[7, 14, 30, 60, 90].map((n) => <option key={n} value={n}>{n} days</option>)}
+        </select>
+      ))
     case 'from':
       return label('From', <input type="date" className={inputClass} value={value || ''} onChange={(e) => set(e.target.value)} />)
     case 'to':

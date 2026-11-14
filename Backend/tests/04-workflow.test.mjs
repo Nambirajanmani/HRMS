@@ -239,6 +239,9 @@ test('6. approval locks the month; payslip reaches the employee only', async () 
   assert.equal(lv.status, 400, `leave in locked month -> ${lv.status}`)
   assert.equal((await api('POST', '/payroll/runs', { token: admin, body: { year: pm.year, month: pm.month } })).status, 400, 'cannot recalculate an approved run')
 
+  // Approved but not yet published: still hidden from the employee
+  assert.equal(expectStatus(await api('GET', '/payroll/payslips/my', { token: empSession.token }), 200).data.payslips.length, 0, 'hidden until published')
+  expectStatus(await api('POST', `/payroll/runs/${run.id}/publish`, { token: admin }), 200, 'publish payslips')
   mine = expectStatus(await api('GET', '/payroll/payslips/my', { token: empSession.token }), 200).data.payslips
   assert.equal(mine.length, 1)
   assert.equal(mine[0].netPay, expectedPay(1000).net)

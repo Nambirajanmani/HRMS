@@ -33,7 +33,7 @@ const Employees = () => {
   const [showFilters, setShowFilters] = useState(() => searchParams.has('employmentStatus') || searchParams.has('departmentId'));
 
   const { hasPermission, can } = useAuth();
-  const canApprove = can('users.manage');
+  const canApprove = can('users.approveLogin');
   const debouncedSearch = useDebounce(search, 300);
   const [approvedCredentials, setApprovedCredentials] = useState(null);
   const [importOpen, setImportOpen] = useState(false);

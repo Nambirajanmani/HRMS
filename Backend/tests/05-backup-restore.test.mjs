@@ -16,7 +16,7 @@ const work = mkdtempSync(path.join(tmpdir(), 'hrms-backup-test-'))
 const live = new PrismaClient({ datasources: { db: { url: process.env.TEST_DB_URL } } })
 after(async () => { await live.$disconnect(); rmSync(work, { recursive: true, force: true }) })
 
-const node = (args) => spawnSync('node', args, { env: { ...process.env, DATABASE_URL: process.env.TEST_DB_URL, BACKUP_DIR: path.join(work, 'backups'), BACKUP_KEEP: '2' }, encoding: 'utf8' })
+const node = (args) => spawnSync('node', args, { env: { ...process.env, DATABASE_URL: process.env.TEST_DB_URL, BACKUP_DIR: path.join(work, 'backups'), BACKUP_KEEP: '2' }, encoding: 'utf8', timeout: 120000 })
 
 test('backup while running, then restore into a separate database', async () => {
   const admin = await adminToken()

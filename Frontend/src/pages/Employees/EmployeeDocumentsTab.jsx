@@ -106,6 +106,7 @@ const EmployeeDocumentsTab = ({ employee, canEdit }) => {
         <ul className="divide-y divide-gray-100 border border-gray-200 rounded-md">
           {docs.map((d) => {
             const expired = d.expiresAt && new Date(d.expiresAt) < new Date()
+            const soon = !expired && d.expiresAt && new Date(d.expiresAt) - new Date() < 30 * 86400000
             return (
               <li key={d.id} className="px-4 py-3 flex flex-wrap items-center gap-3">
                 <div className="min-w-0 flex-1">
@@ -113,7 +114,7 @@ const EmployeeDocumentsTab = ({ employee, canEdit }) => {
                   <div className="text-xs text-gray-500">
                     {TYPES[d.documentType] || d.documentType} · {d.fileName} · {size(d.fileSize)} · added {new Date(d.createdAt).toLocaleDateString()}
                     {d.expiresAt && (
-                      <span className={expired ? 'text-red-600 font-medium' : ''}> · {expired ? 'expired' : 'expires'} {new Date(d.expiresAt).toLocaleDateString()}</span>
+                      <span className={expired ? 'text-red-600 font-medium' : soon ? 'text-amber-700 font-medium' : ''}> · {expired ? 'expired' : soon ? 'expires soon:' : 'expires'} {new Date(d.expiresAt).toLocaleDateString()}</span>
                     )}
                   </div>
                 </div>

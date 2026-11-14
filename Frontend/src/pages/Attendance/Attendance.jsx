@@ -1,8 +1,9 @@
+import { useSearchParams } from 'react-router-dom'
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from 'react-query'
 import toast from 'react-hot-toast'
 import { ChevronLeftIcon, ChevronRightIcon, ArrowDownTrayIcon, MagnifyingGlassIcon, ArrowPathIcon } from '@heroicons/react/24/outline'
-import { attendanceAPI, departmentAPI, saveBlob } from '../../services/api'
+import { attendanceAPI, departmentAPI, saveBlob, attendanceRequestAPI } from '../../services/api'
 import { useAuth } from '../../contexts/AuthContext'
 import { useDebounce } from '../../hooks/useDebounce'
 import Badge from '../../components/UI/Badge'
@@ -10,6 +11,7 @@ import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import ConfirmDialog from '../../components/UI/ConfirmDialog'
 import { STATUS_META, timeOf, CorrectionModal } from './attendanceUi'
 import EmployeeMonthModal from './EmployeeMonthModal'
+import AttendanceRequestsTab from './AttendanceRequestsTab'
 
 const todayYmd = () => new Date().toLocaleDateString('en-CA')
 const shiftDay = (ymd, n) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10)
@@ -32,7 +34,10 @@ const Attendance = () => {
   const canCorrect = can('attendance.manage')
   const queryClient = useQueryClient()
 
-  const [tab, setTab] = useState('daily')
+  const [searchParams] = useSearchParams()
+  const [tab, setTab] = useState(() => (['daily', 'monthly', 'requests'].includes(searchParams.get('tab')) ? searchParams.get('tab') : 'daily'))
+  const { data: pendingRes } = useQuery('attendance-requests-count', () => attendanceRequestAPI.list({ status: 'PENDING' }), { enabled: canCorrect, refetchInterval: 120000 })
+  const pendingRequests = pendingRes?.data?.pending || 0
   const [date, setDate] = useState(todayYmd())
   const [month, setMonth] = useState(todayYmd().slice(0, 7))
   const [departmentId, setDepartmentId] = useState('')
@@ -94,7 +99,7 @@ const Attendance = () => {
 
       <div className="border-b border-gray-200">
         <nav className="flex gap-6" aria-label="Attendance views">
-          {[['daily', 'Daily'], ['monthly', 'Monthly report']].map(([k, v]) => (
+          {[['daily', 'Daily'], ['monthly', 'Monthly report'], ...(canCorrect ? [['requests', `Correction requests${pendingRequests ? ` (${pendingRequests})` : ''}`]] : [])].map(([k, v]) => (
             <button key={k} type="button" onClick={() => setTab(k)}
               className={`py-2 text-sm border-b-2 -mb-px ${tab === k ? 'border-indigo-600 text-indigo-700 font-medium' : 'border-transparent text-gray-600 hover:text-gray-900'}`}>
               {v}
@@ -103,8 +108,10 @@ const Attendance = () => {
         </nav>
       </div>
 
+      {tab === 'requests' && <AttendanceRequestsTab departments={departments} timeZone={daily?.rules?.timeZone || monthly?.timeZone} />}
+
       {/* Filters */}
-      <div className="flex flex-col lg:flex-row gap-3 lg:items-center">
+      <div className={`flex flex-col lg:flex-row gap-3 lg:items-center ${tab === 'requests' ? 'hidden' : ''}`}>
         {tab === 'daily' ? (
           <div className="flex items-center gap-1">
             <button type="button" onClick={() => setDate(shiftDay(date, -1))} className="p-2 rounded-md hover:bg-gray-100" aria-label="Previous day"><ChevronLeftIcon className="h-5 w-5" /></button>

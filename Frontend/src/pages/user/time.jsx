@@ -3,6 +3,7 @@ import { Clock, LogIn, LogOut, Calendar, CheckCircle, XCircle } from "lucide-rea
 import { useAuth } from "../../contexts/AuthContext";
 import { timeAPI } from "../../services/api";
 import toast from "react-hot-toast";
+import MyCorrectionRequests from "./MyCorrectionRequests";
 
 export default function EmployeeAttendance() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -227,6 +228,7 @@ export default function EmployeeAttendance() {
             </tbody>
           </table>
         </div>
+        <MyCorrectionRequests />
       </div>
     
   );

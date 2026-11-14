@@ -6,7 +6,7 @@ import { BellIcon } from '@heroicons/react/24/outline'
 import { notificationAPI } from '../../services/api'
 import { timeAgo } from '../../utils/timeAgo'
 
-const TYPE_DOT = { LEAVE: 'bg-sky-500', PAYROLL: 'bg-emerald-500' }
+const TYPE_DOT = { LEAVE: 'bg-sky-500', PAYROLL: 'bg-emerald-500', ATTENDANCE: 'bg-amber-500', HR: 'bg-violet-500' }
 
 // Unread count is polled every minute; the list loads when the menu opens.
 const NotificationBell = () => {

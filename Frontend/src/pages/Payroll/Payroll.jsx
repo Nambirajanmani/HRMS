@@ -10,7 +10,7 @@ import ConfirmDialog from '../../components/UI/ConfirmDialog'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import Payslip from '../../components/Payroll/Payslip'
 
-const STATUS = { DRAFT: ['warning', 'Draft'], APPROVED: ['success', 'Approved · locked'], PAID: ['info', 'Paid'] }
+const STATUS = { DRAFT: ['warning', 'Draft'], SUBMITTED: ['info', 'Waiting for Admin approval'], APPROVED: ['success', 'Approved · locked'], PAID: ['info', 'Paid'] }
 const money = (n) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const monthLabel = (y, m) => new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
 const inputClass = 'px-3 py-2 border border-gray-300 rounded-md text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500'
@@ -25,6 +25,7 @@ const RunDetail = ({ runId, onBack }) => {
   const { can } = useAuth()
   const canManage = can('payroll.manage')
   const canApprove = can('payroll.approve')
+  const canSubmit = can('payroll.submit')
   const queryClient = useQueryClient()
   const [adjusting, setAdjusting] = useState(null)
   const [payslipFor, setPayslipFor] = useState(null)
@@ -40,6 +41,9 @@ const RunDetail = ({ runId, onBack }) => {
   const recalc = useMutation(() => payrollAPI.run(run.year, run.month), { onSuccess: (r) => { toast.success(r?.message || 'Recalculated'); refresh() }, onError })
   const act = useMutation(({ kind, reason }) => (
     kind === 'approve' ? payrollAPI.approve(runId)
+      : kind === 'submit' ? payrollAPI.submit(runId)
+      : kind === 'sendback' ? payrollAPI.sendBack(runId, reason)
+      : kind === 'publish' ? payrollAPI.publish(runId)
       : kind === 'reopen' ? payrollAPI.reopen(runId, reason)
         : kind === 'paid' ? payrollAPI.markPaid(runId)
           : payrollAPI.deleteDraft(runId)
@@ -63,7 +67,10 @@ const RunDetail = ({ runId, onBack }) => {
   const draft = run.status === 'DRAFT'
   const blocking = run.warnings.filter((w) => w.type === 'NO_ATTENDANCE')
   const confirmCopy = {
-    approve: [`Approve ${monthLabel(run.year, run.month)} payroll?`, `Net pay ${money(run.totalNet)} for ${run.employeeCount} employee(s). The month is locked: attendance and leave in it can no longer change, and employees can see their payslips.`, 'Approve & lock', false, false],
+    approve: [`Approve ${monthLabel(run.year, run.month)} payroll?`, `Net pay ${money(run.totalNet)} for ${run.employeeCount} employee(s). The month is locked: attendance and leave in it can no longer change. Payslips are visible to employees once they are published.`, 'Approve & lock', false, false],
+    submit: ['Submit to an Admin?', 'The month is sent for approval and can no longer be changed unless the Admin sends it back.', 'Submit', false, false],
+    sendback: ['Send back for changes?', 'The run goes back to draft. Your reason is shown to the person who prepared it.', 'Send back', true, true],
+    publish: ['Publish payslips?', 'Every employee in this run can now see and print their payslip, and is notified.', 'Publish', false, false],
     reopen: ['Reopen payroll?', 'The run goes back to draft so it can be recalculated. Payslips are hidden until it is approved again.', 'Reopen', true, true],
     paid: ['Mark as paid?', 'Use this after the bank transfer is done. A paid payroll cannot be reopened.', 'Mark paid', false, false],
     delete: ['Delete draft payroll?', 'The draft and its adjustments are removed. You can run the month again.', 'Delete', true, false]
@@ -82,7 +89,8 @@ const RunDetail = ({ runId, onBack }) => {
             <h1 className="text-2xl font-bold text-gray-900">{monthLabel(run.year, run.month)}</h1>
             <Badge variant={variant}>{label}</Badge>
           </div>
-          {run.approvedAt && <p className="text-sm text-gray-600 mt-1">Approved {new Date(run.approvedAt).toLocaleString()}{run.approvedBy?.email && ` by ${run.approvedBy.email}`}</p>}
+          {run.approvedAt && <p className="text-sm text-gray-600 mt-1">Approved {new Date(run.approvedAt).toLocaleString()}{run.approvedBy?.email && ` by ${run.approvedBy.email}`}{run.publishedAt ? ` · payslips published ${new Date(run.publishedAt).toLocaleDateString()}` : ' · payslips not published yet'}</p>}
+          {run.status === 'SUBMITTED' && <p className="text-sm text-gray-600 mt-1">Submitted {new Date(run.submittedAt).toLocaleString()}{!canApprove && ' · an Admin will approve it or send it back'}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => doExport('summary')} disabled={!!exporting} className="inline-flex items-center px-3 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50">
@@ -101,7 +109,10 @@ const RunDetail = ({ runId, onBack }) => {
               <button type="button" onClick={() => setConfirm('delete')} className="px-3 py-2 text-sm rounded-md text-red-700 hover:bg-red-50">Delete draft</button>
             </>
           )}
-          {draft && canApprove && <button type="button" onClick={() => setConfirm('approve')} className="px-4 py-2 text-sm rounded-md bg-green-600 text-white hover:bg-green-700">Approve &amp; lock</button>}
+          {draft && canSubmit && !canApprove && <button type="button" onClick={() => setConfirm('submit')} className="px-4 py-2 text-sm rounded-md bg-indigo-600 text-white hover:bg-indigo-700">Submit to Admin</button>}
+          {run.status === 'SUBMITTED' && canApprove && <button type="button" onClick={() => setConfirm('sendback')} className="px-3 py-2 text-sm rounded-md border border-amber-300 text-amber-800 hover:bg-amber-50">Send back</button>}
+          {(draft || run.status === 'SUBMITTED') && canApprove && <button type="button" onClick={() => setConfirm('approve')} className="px-4 py-2 text-sm rounded-md bg-green-600 text-white hover:bg-green-700">Approve &amp; lock</button>}
+          {['APPROVED', 'PAID'].includes(run.status) && !run.publishedAt && canSubmit && <button type="button" onClick={() => setConfirm('publish')} className="px-4 py-2 text-sm rounded-md bg-indigo-600 text-white hover:bg-indigo-700">Publish payslips</button>}
           {run.status === 'APPROVED' && canApprove && (
             <>
               <button type="button" onClick={() => setConfirm('reopen')} className="px-3 py-2 text-sm rounded-md border border-amber-300 text-amber-800 hover:bg-amber-50">Reopen</button>
@@ -110,6 +121,15 @@ const RunDetail = ({ runId, onBack }) => {
           )}
         </div>
       </div>
+
+      {draft && run.reviewComment && (
+        <div className="rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          <strong>Sent back by an Admin:</strong> {run.reviewComment}
+        </div>
+      )}
+      {run.hiddenRecords > 0 && (
+        <p className="text-xs text-gray-500">{run.hiddenRecords} record(s) belonging to Admin users are not shown; totals here exclude them.</p>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {[['Employees', run.employeeCount], ['Gross pay', money(run.totalGross)], ['Deductions', money(run.totalDeductions)], ['Net pay', money(run.totalNet)]].map(([k, v]) => (

@@ -16,23 +16,39 @@ import {
   ChevronDoubleLeftIcon,
   ChevronDoubleRightIcon,
   DocumentChartBarIcon,
+  ClipboardDocumentCheckIcon,
+  ShareIcon,
+  UserGroupIcon,
+  BriefcaseIcon,
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline'
 import { useAuth } from '../../contexts/AuthContext'
 import { cn } from '../../utils/cn'
 
-// Admin/HR/Manager navigation
+// Admin / HR navigation: each item shows only if the user has its permission
+// (the same list the server enforces), so HR automatically gets the HR menu.
 const adminNavigation = [
-  { name: 'Dashboard', href: '/dashboard', icon: HomeIcon },
-  { name: 'Employees', href: '/employees', icon: UsersIcon },
-  { name: 'Departments', href: '/departments', icon: BuildingOfficeIcon },
-  { name: 'Attendance', href: '/attendance', icon: ClockIcon },
-  { name: 'Leave Requests', href: '/leave', icon: CalendarDaysIcon },
-  { name: 'Payroll', href: '/payroll', icon: CurrencyDollarIcon },
-  { name: 'Reports', href: '/reports', icon: DocumentChartBarIcon },
-  { name: 'Users & Roles', href: '/users', icon: KeyIcon },
-  { name: 'Audit Log', href: '/audit-log', icon: ShieldCheckIcon },
-  { name: 'Settings', href: '/settings', icon: CogIcon },
+  { name: 'Dashboard', href: '/dashboard', icon: HomeIcon, permission: 'dashboard.view' },
+  { name: 'Employees', href: '/employees', icon: UsersIcon, permission: 'employees.view' },
+  { name: 'Recruitment', href: '/recruitment', icon: BriefcaseIcon, permission: 'recruitment.view' },
+  { name: 'Onboarding & Exits', href: '/onboarding', icon: ClipboardDocumentCheckIcon, permission: 'employees.view' },
+  { name: 'Org Chart', href: '/org-chart', icon: ShareIcon, permission: 'employees.view' },
+  { name: 'Departments', href: '/departments', icon: BuildingOfficeIcon, permission: 'departments.view' },
+  { name: 'Attendance', href: '/attendance', icon: ClockIcon, permission: 'attendance.view' },
+  { name: 'Leave Requests', href: '/leave', icon: CalendarDaysIcon, permission: 'leave.view' },
+  { name: 'Team Leave', href: '/team/leave', icon: UserGroupIcon, permission: 'leave.approve.team' },
+  { name: 'Payroll', href: '/payroll', icon: CurrencyDollarIcon, permission: 'payroll.view' },
+  { name: 'Reports', href: '/reports', icon: DocumentChartBarIcon, permission: 'reports.view' },
+  { name: 'Users & Roles', href: '/users', icon: KeyIcon, permission: 'users.view' },
+  { name: 'Audit Log', href: '/audit-log', icon: ShieldCheckIcon, permission: 'audit.view' },
+  { name: 'Settings', href: '/settings', icon: CogIcon, permission: 'settings.view' },
+]
+
+// Self-service for HR / Managers / Admins who are also employees
+const selfNavigation = [
+  { name: 'My Attendance', href: '/user/time', icon: ClockIcon },
+  { name: 'My Leave', href: '/user/leave', icon: CalendarDaysIcon },
+  { name: 'My Payslips', href: '/user/payslips', icon: CurrencyDollarIcon },
 ]
 
 // Employee-only navigation
@@ -46,7 +62,7 @@ const employeeNavigation = [
 const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
   const location = useLocation()
   const navigate = useNavigate()
-  const { user, logout } = useAuth()
+  const { user, logout, can } = useAuth()
 
   // Get user role safely - normalize to uppercase for comparison
   const userRole = (user?.role || 'EMPLOYEE').toUpperCase()
@@ -56,7 +72,8 @@ const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
     if (userRole === 'EMPLOYEE') {
       return employeeNavigation
     }
-    return adminNavigation
+    const items = adminNavigation.filter((item) => !item.permission || can(item.permission))
+    return user?.employee ? [...items, ...selfNavigation] : items
   }
 
   const currentNavigation = getNavigation()

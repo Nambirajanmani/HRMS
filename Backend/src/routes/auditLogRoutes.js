@@ -13,6 +13,7 @@ import { describeAudit, diffAudit, actorName, resolveSubjects, RESOURCE_LABELS }
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 import { sendCsv } from '../utils/csv.js';
 import { like } from '../utils/dbText.js';
+import { can } from '../config/permissions.js';
 
 const router = express.Router();
 router.use(authenticate, requirePermission('audit.view'));
@@ -57,6 +58,9 @@ const buildWhere = (f) => ({
   }),
 });
 
+// HR (no audit.view.all) only ever sees their own actions, whatever the filters say
+const scope = (req, f) => (can(req.user.role, 'audit.view.all') ? f : { ...f, userId: req.user.id });
+
 const userInclude = { user: { select: { id: true, email: true, role: true, employee: { select: { firstName: true, lastName: true } } } } };
 
 const present = (log, subjects) => ({
@@ -76,7 +80,7 @@ const present = (log, subjects) => ({
 
 router.get('/', async (req, res, next) => {
   try {
-    const f = parseFilters(req.query);
+    const f = scope(req, parseFilters(req.query));
     const where = buildWhere(f);
     const [logs, total] = await Promise.all([
       prisma.auditLog.findMany({ where, include: userInclude, orderBy: { timestamp: 'desc' }, skip: (f.page - 1) * f.limit, take: f.limit }),
@@ -92,7 +96,7 @@ router.get('/meta', async (req, res, next) => {
     const [resources, users] = await Promise.all([
       prisma.auditLog.groupBy({ by: ['resource'], _count: { _all: true } }),
       prisma.user.findMany({
-        where: { auditLogs: { some: {} } },
+        where: { auditLogs: { some: {} }, ...(!can(req.user.role, 'audit.view.all') && { id: req.user.id }) },
         select: { id: true, email: true, employee: { select: { firstName: true, lastName: true } } },
         orderBy: { email: 'asc' },
       }),
@@ -110,7 +114,7 @@ router.get('/meta', async (req, res, next) => {
 
 router.get('/export', async (req, res, next) => {
   try {
-    const f = parseFilters(req.query);
+    const f = scope(req, parseFilters(req.query));
     const logs = await prisma.auditLog.findMany({ where: buildWhere(f), include: userInclude, orderBy: { timestamp: 'desc' }, take: 10000 });
     const subjects = await resolveSubjects(prisma, logs);
     await createAuditLog(req.user.id, 'READ', 'audit_logs', null, null, { export: 'csv', rows: logs.length }, req);
@@ -128,7 +132,7 @@ router.get('/export', async (req, res, next) => {
 router.get('/:id', async (req, res, next) => {
   try {
     const log = await prisma.auditLog.findUnique({ where: { id: req.params.id }, include: userInclude });
-    if (!log) throw new NotFoundError('Audit entry not found');
+    if (!log || (!can(req.user.role, 'audit.view.all') && log.userId !== req.user.id)) throw new NotFoundError('Audit entry not found');
     res.json({
       status: 'success',
       data: { ...present(log, await resolveSubjects(prisma, [log])), userAgent: log.userAgent, oldValues: log.oldValues, newValues: log.newValues, changes: diffAudit(log) },

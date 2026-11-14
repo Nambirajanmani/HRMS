@@ -15,7 +15,7 @@ For employees using the HRMS employee portal.
   - You're **late** if you check in after the set start time plus grace minutes.
   - Working less than the half-day hours counts as a **half day**.
   - Working less than the absent hours counts as **absent**.
-- **Missed a check-in or check-out?** Ask HR to correct the day; they record a reason.
+- **Forgot to check in or out, or a time is wrong?** Use **Request a correction** on the Attendance page, for any day in the last 30 days. HR approves or rejects it, and you are notified. For older days, ask HR.
 
 ## Leave
 
@@ -23,12 +23,13 @@ For employees using the HRMS employee portal.
   - Only working days are counted; weekends and holidays aren't.
   - You can apply for past days up to 30 days back. For anything older, ask HR.
 - **Your balance** shows days available, used and waiting for approval. You can't ask for more than you have left.
-- **Decisions:** you get a notification when HR approves or rejects a request; a rejection includes a comment.
+- **Who approves:** your **manager** approves first, then **HR** gives the final approval. If you have no manager, it goes straight to HR.
+- **Decisions:** you get a notification at each step. A rejection includes a comment.
 - **Cancelling:** you can cancel a pending request, or an approved one before it starts.
 
 ## Payslips
 
-- **Payslips** lists your payslips once HR has approved that month's payroll.
+- **Payslips** lists your payslips once the month's payroll is approved and HR has **published** the payslips. You get a notification when it is ready.
 - **Print / Save as PDF** saves or prints a payslip.
 - **Account number:** only the last 4 digits of your bank account are shown.
 

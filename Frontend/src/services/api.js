@@ -289,6 +289,7 @@ export const leaveAPI = {
   deletePolicy: (id) => del(`/leave-policies/${id}`),
   // Admin: decisions, calendar
   decide: (id, data) => post(`/leave/${id}/decision`, data),
+  getTeam: (params) => get('/leave/team', { params }),
   cancel: (id, reason) => post(`/leave/${id}/cancel`, { reason }),
   getCalendar: (params) => get('/leave/calendar', { params }),
   // Leave balances
@@ -303,6 +304,11 @@ export const payrollAPI = {
   getRun: (id) => get(`/payroll/runs/${id}`),
   run: (year, month) => post('/payroll/runs', { year, month }, { timeout: 120000 }),
   approve: (id) => post(`/payroll/runs/${id}/approve`),
+  submit: (id) => post(`/payroll/runs/${id}/submit`),
+  sendBack: (id, comment) => post(`/payroll/runs/${id}/send-back`, { comment }),
+  publish: (id) => post(`/payroll/runs/${id}/publish`),
+  salaryHistory: (employeeId) => get(`/employees/${employeeId}/salary/history`),
+  decideSalary: (employeeId, revisionId, data) => post(`/employees/${employeeId}/salary/revisions/${revisionId}/decision`, data),
   reopen: (id, reason) => post(`/payroll/runs/${id}/reopen`, { reason }),
   markPaid: (id) => post(`/payroll/runs/${id}/mark-paid`),
   deleteDraft: (id) => del(`/payroll/runs/${id}`),
@@ -414,6 +420,56 @@ export const reportsAPI = {
   list: () => get('/reports'),
   run: (key, params) => get(`/reports/${key}`, { params }),
   exportCsv: (key, params) => api.get(`/reports/${key}/export`, { params, responseType: 'blob' })
+};
+
+// Onboarding / offboarding checklists, probation, planned exits
+export const lifecycleAPI = {
+  overview: () => get('/employees/lifecycle/overview'),
+  get: (id) => get(`/employees/${id}/checklists`),
+  startOnboarding: (id) => post(`/employees/${id}/checklists/onboarding`),
+  addItem: (id, type, data) => post(`/employees/${id}/checklists/${type}/items`, data),
+  updateItem: (id, itemId, data) => patch(`/employees/${id}/checklists/items/${itemId}`, data),
+  deleteItem: (id, itemId) => del(`/employees/${id}/checklists/items/${itemId}`),
+  startOffboarding: (id, data) => post(`/employees/${id}/offboarding`, data),
+  cancelOffboarding: (id, data) => del(`/employees/${id}/offboarding`, { data }),
+  confirmProbation: (id, data) => post(`/employees/${id}/probation/confirm`, data),
+  extendProbation: (id, data) => post(`/employees/${id}/probation/extend`, data)
+};
+
+// Reporting structure
+export const orgAPI = {
+  chart: (params) => get('/employees/org-chart', { params }),
+  reassign: (data) => post('/employees/reassign-manager', data),
+  history: (id) => get(`/employees/${id}/manager-history`)
+};
+
+// Employee attendance correction requests (regularization)
+export const attendanceRequestAPI = {
+  create: (data) => post('/attendance-requests', data),
+  my: () => get('/attendance-requests/my'),
+  cancel: (id) => post(`/attendance-requests/${id}/cancel`),
+  list: (params) => get('/attendance-requests', { params }),
+  decide: (id, data) => post(`/attendance-requests/${id}/decision`, data)
+};
+
+// Recruitment (HR portal)
+export const recruitmentAPI = {
+  overview: () => get('/recruitment/overview'),
+  jobs: (params) => get('/recruitment/jobs', { params }),
+  createJob: (data) => post('/recruitment/jobs', data),
+  job: (id) => get(`/recruitment/jobs/${id}`),
+  updateJob: (id, data) => put(`/recruitment/jobs/${id}`, data),
+  setJobStatus: (id, data) => patch(`/recruitment/jobs/${id}/status`, data),
+  candidates: (jobId, params) => get(`/recruitment/jobs/${jobId}/candidates`, { params }),
+  addCandidate: (jobId, formData) => post(`/recruitment/jobs/${jobId}/candidates`, formData),
+  candidate: (id) => get(`/recruitment/candidates/${id}`),
+  updateCandidate: (id, data) => put(`/recruitment/candidates/${id}`, data),
+  uploadResume: (id, formData) => post(`/recruitment/candidates/${id}/resume`, formData),
+  downloadResume: (id) => api.get(`/recruitment/candidates/${id}/resume`, { responseType: 'blob' }),
+  moveStage: (id, data) => post(`/recruitment/candidates/${id}/stage`, data),
+  scheduleInterview: (id, data) => post(`/recruitment/candidates/${id}/interviews`, data),
+  recordInterview: (id, data) => patch(`/recruitment/interviews/${id}`, data),
+  hire: (id, data) => post(`/recruitment/candidates/${id}/hire`, data)
 };
 
 export const dashboardAPI = {

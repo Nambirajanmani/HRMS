@@ -21,6 +21,7 @@ import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { getSettings } from './settingsStore.js';
 import { loadRules, todayLocal, monthlyView } from './attendanceEngine.js';
 import { countLeaveDays } from './leaveService.js';
+import { assertNotOwnRecord, assertNotAdminRecord } from '../utils/guards.js';
 
 const DAY = 86400000;
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -231,10 +232,21 @@ export const runPayroll = async (body, req) => {
 
   await createAuditLog(req.user.id, existing ? 'UPDATE' : 'CREATE', 'payroll_runs', run.id, null,
     { month: result.m.ym, employees: run.employeeCount, totalNet: run.totalNet, recalculated: !!existing }, req);
-  return getRun(run.id);
+  return getRun(run.id, viewerOf(req));
 };
 
-export const getRun = async (id) => {
+// Only an Admin sees the pay of Admin users. Everyone else gets the run without those
+// records, with totals, department cost and deductions recalculated from what they can see.
+const viewerOf = (req) => ({ isAdmin: String(req?.user?.role || '').toUpperCase() === 'ADMIN' });
+const viewerIsAdmin = (viewer) => !viewer || viewer.isAdmin !== false;
+const sumRecords = (records) => ({
+  totalGross: round2(records.reduce((t, r) => t + (r.grossPay || 0), 0)),
+  totalDeductions: round2(records.reduce((t, r) => t + (r.grossPay || 0) - r.netPay, 0)),
+  totalNet: round2(records.reduce((t, r) => t + r.netPay, 0)),
+  employeeCount: records.length,
+});
+
+export const getRun = async (id, viewer = null) => {
   const run = await prisma.payrollRun.findUnique({
     where: { id },
     include: {
@@ -244,7 +256,7 @@ export const getRun = async (id) => {
           employee: {
             select: {
               id: true, employeeId: true, firstName: true, lastName: true, bankName: true, bankAccountNumber: true, bankBranch: true,
-              department: { select: { name: true } }, position: { select: { title: true } },
+              department: { select: { name: true } }, position: { select: { title: true } }, user: { select: { role: true } },
             },
           },
         },
@@ -253,6 +265,12 @@ export const getRun = async (id) => {
     },
   });
   if (!run) throw new NotFoundError('Payroll run not found');
+  let hiddenRecords = 0;
+  if (!viewerIsAdmin(viewer)) {
+    const visible = run.records.filter((r) => r.employee.user?.role !== 'ADMIN');
+    hiddenRecords = run.records.length - visible.length;
+    if (hiddenRecords) Object.assign(run, { records: visible }, sumRecords(visible));
+  }
   let warnings = [];
   try { warnings = JSON.parse(run.notes || '[]'); } catch { warnings = []; }
 
@@ -273,16 +291,27 @@ export const getRun = async (id) => {
     departments: [...byDept.values()].map((d) => ({ ...d, gross: round2(d.gross), deductions: round2(d.deductions), net: round2(d.net) })),
     deductionTotals,
     missingBankDetails: run.records.filter((r) => !r.employee.bankAccountNumber).length,
+    hiddenRecords, // Admin users' pay, not shown to non-Admins
   };
 };
 
-export const listRuns = async ({ year }) => prisma.payrollRun.findMany({
-  where: year ? { year } : {},
-  orderBy: [{ year: 'desc' }, { month: 'desc' }],
-  include: { approvedBy: { select: { email: true } } },
-});
+export const listRuns = async ({ year }, viewer = null) => {
+  const runs = await prisma.payrollRun.findMany({
+    where: year ? { year } : {},
+    orderBy: [{ year: 'desc' }, { month: 'desc' }],
+    include: { approvedBy: { select: { email: true } } },
+  });
+  if (viewerIsAdmin(viewer)) return runs;
+  const out = [];
+  for (const run of runs) {
+    const visible = await prisma.payrollRecord.findMany({ where: { payrollRunId: run.id, employee: { OR: [{ user: null }, { user: { role: { not: 'ADMIN' } } }] } }, select: { grossPay: true, netPay: true } });
+    out.push({ ...run, ...sumRecords(visible) });
+  }
+  return out;
+};
 
 const assertDraft = (run) => {
+  if (run.status === 'SUBMITTED') throw new ValidationError('This payroll is with an Admin for approval. Ask the Admin to send it back to make changes.', null, 'RUN_SUBMITTED');
   if (run.status !== 'DRAFT') throw new ValidationError('This payroll is locked. Reopen it to make changes.', null, 'RUN_LOCKED');
 };
 
@@ -299,6 +328,10 @@ export const adjustRecord = async (recordId, body, req) => {
     throw new ValidationError('Add a note explaining the bonus or deduction', null, 'NOTE_REQUIRED');
   }
   const record = await prisma.payrollRecord.findUnique({ where: { id: recordId }, include: { payrollRun: true, employee: { select: { employeeId: true } } } });
+  if (record) {
+    assertNotOwnRecord(req, record.employeeId, 'add a bonus or deduction to');
+    await assertNotAdminRecord(req, record.employeeId);
+  }
   if (!record) throw new NotFoundError('Payroll record not found');
   assertDraft(record.payrollRun);
 
@@ -325,24 +358,71 @@ export const adjustRecord = async (recordId, body, req) => {
 export const approveRun = async (id, req) => {
   const run = await prisma.payrollRun.findUnique({ where: { id }, include: { _count: { select: { records: true } } } });
   if (!run) throw new NotFoundError('Payroll run not found');
-  assertDraft(run);
+  if (!['DRAFT', 'SUBMITTED'].includes(run.status)) assertDraft(run);
   if (!run._count.records) throw new ValidationError('There is nobody to pay in this run', null, 'EMPTY_RUN');
   const now = new Date();
   await prisma.$transaction([
-    prisma.payrollRun.update({ where: { id }, data: { status: 'APPROVED', approvedById: req.user.id, approvedAt: now, lockedAt: now } }),
+    prisma.payrollRun.update({ where: { id }, data: { status: 'APPROVED', approvedById: req.user.id, approvedAt: now, lockedAt: now, reviewComment: null, reviewedAt: now } }),
     prisma.payrollRecord.updateMany({ where: { payrollRunId: id }, data: { status: 'APPROVED', processedAt: now } }),
   ]);
   await createAuditLog(req.user.id, 'APPROVE', 'payroll_runs', id, { status: 'DRAFT' },
     { status: 'APPROVED', month: `${run.year}-${pad(run.month)}`, totalNet: run.totalNet, employees: run.employeeCount }, req);
-
-  // Payslip notifications
-  const recs = await prisma.payrollRecord.findMany({ where: { payrollRunId: id }, select: { employee: { select: { userId: true } } } });
-  const label = new Date(Date.UTC(run.year, run.month - 1, 1)).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-  const userIds = recs.map((r) => r.employee.userId).filter(Boolean);
-  if (userIds.length) {
-    await prisma.notification.createMany({ data: userIds.map((userId) => ({ userId, message: `Your payslip for ${label} is ready`, type: 'PAYROLL', link: '/user/payslips' })) });
+  if (run.submittedById && run.submittedById !== req.user.id) {
+    await notifyUsers([run.submittedById], `Payroll for ${monthLabel(run)} was approved. You can now publish the payslips.`, '/payroll');
   }
-  return getRun(id);
+  return getRun(id, viewerOf(req));
+};
+
+const monthLabel = (run) => new Date(Date.UTC(run.year, run.month - 1, 1)).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+const notifyUsers = async (userIds, message, link) => {
+  const ids = [...new Set(userIds.filter(Boolean))];
+  if (ids.length) await prisma.notification.createMany({ data: ids.map((userId) => ({ userId, message, type: 'PAYROLL', link })) });
+};
+
+// HR: send a prepared draft to an Admin for approval
+export const submitRun = async (id, req) => {
+  const run = await prisma.payrollRun.findUnique({ where: { id }, include: { _count: { select: { records: true } } } });
+  if (!run) throw new NotFoundError('Payroll run not found');
+  if (run.status !== 'DRAFT') throw new ValidationError(`This payroll is already ${run.status.toLowerCase()}`, null, 'NOT_DRAFT');
+  if (!run._count.records) throw new ValidationError('There is nobody to pay in this run', null, 'EMPTY_RUN');
+  const now = new Date();
+  await prisma.$transaction([
+    prisma.payrollRun.update({ where: { id }, data: { status: 'SUBMITTED', submittedAt: now, submittedById: req.user.id, reviewComment: null } }),
+    prisma.payrollRecord.updateMany({ where: { payrollRunId: id }, data: { status: 'PROCESSED' } }),
+  ]);
+  await createAuditLog(req.user.id, 'UPDATE', 'payroll_runs', id, { status: 'DRAFT' }, { status: 'SUBMITTED', month: `${run.year}-${pad(run.month)}` }, req);
+  const admins = await prisma.user.findMany({ where: { role: 'ADMIN', isActive: true, id: { not: req.user.id } }, select: { id: true } });
+  await notifyUsers(admins.map((a) => a.id), `Payroll for ${monthLabel(run)} was submitted for your approval`, '/payroll');
+  return getRun(id, viewerOf(req));
+};
+
+// Admin: send a submitted run back to HR with the reason
+export const rejectRun = async (id, body, req) => {
+  const { comment } = parse(z.object({ comment: z.string({ required_error: 'Explain what needs changing' }).trim().min(5, 'Explain what needs changing').max(500) }), body);
+  const run = await prisma.payrollRun.findUnique({ where: { id } });
+  if (!run) throw new NotFoundError('Payroll run not found');
+  if (run.status !== 'SUBMITTED') throw new ValidationError('Only a submitted payroll can be sent back', null, 'NOT_SUBMITTED');
+  const now = new Date();
+  await prisma.$transaction([
+    prisma.payrollRun.update({ where: { id }, data: { status: 'DRAFT', reviewComment: comment, reviewedAt: now } }),
+    prisma.payrollRecord.updateMany({ where: { payrollRunId: id }, data: { status: 'DRAFT' } }),
+  ]);
+  await createAuditLog(req.user.id, 'REJECT', 'payroll_runs', id, { status: 'SUBMITTED' }, { status: 'DRAFT', comment, month: `${run.year}-${pad(run.month)}` }, req);
+  await notifyUsers([run.submittedById], `Payroll for ${monthLabel(run)} was sent back: ${comment}`, '/payroll');
+  return getRun(id, viewerOf(req));
+};
+
+// After approval: make the payslips visible to employees and tell them
+export const publishRun = async (id, req) => {
+  const run = await prisma.payrollRun.findUnique({ where: { id } });
+  if (!run) throw new NotFoundError('Payroll run not found');
+  if (!['APPROVED', 'PAID'].includes(run.status)) throw new ValidationError('Payslips can only be published after an Admin approves the payroll', null, 'NOT_APPROVED');
+  if (run.publishedAt) throw new ValidationError('These payslips are already published', null, 'ALREADY_PUBLISHED');
+  await prisma.payrollRun.update({ where: { id }, data: { publishedAt: new Date(), publishedById: req.user.id } });
+  await createAuditLog(req.user.id, 'UPDATE', 'payroll_runs', id, { publishedAt: null }, { published: true, month: `${run.year}-${pad(run.month)}` }, req);
+  const recs = await prisma.payrollRecord.findMany({ where: { payrollRunId: id }, select: { employee: { select: { userId: true } } } });
+  await notifyUsers(recs.map((r) => r.employee.userId), `Your payslip for ${monthLabel(run)} is ready`, '/user/payslips');
+  return getRun(id, viewerOf(req));
 };
 
 export const reopenRun = async (id, body, req) => {
@@ -350,13 +430,14 @@ export const reopenRun = async (id, body, req) => {
   const run = await prisma.payrollRun.findUnique({ where: { id } });
   if (!run) throw new NotFoundError('Payroll run not found');
   if (run.status === 'DRAFT') throw new ValidationError('This payroll is not locked', null, 'NO_CHANGE');
+  if (run.status === 'SUBMITTED') throw new ValidationError('This payroll is waiting for approval; send it back instead', null, 'USE_SEND_BACK');
   if (run.status === 'PAID') throw new ValidationError('A paid payroll cannot be reopened', null, 'ALREADY_PAID');
   await prisma.$transaction([
-    prisma.payrollRun.update({ where: { id }, data: { status: 'DRAFT', lockedAt: null, approvedAt: null, approvedById: null } }),
+    prisma.payrollRun.update({ where: { id }, data: { status: 'DRAFT', lockedAt: null, approvedAt: null, approvedById: null, publishedAt: null, publishedById: null, submittedAt: null } }),
     prisma.payrollRecord.updateMany({ where: { payrollRunId: id }, data: { status: 'DRAFT', processedAt: null } }),
   ]);
   await createAuditLog(req.user.id, 'UNLOCK', 'payroll_runs', id, { status: run.status, approvedAt: run.approvedAt }, { status: 'DRAFT', reason }, req);
-  return getRun(id);
+  return getRun(id, viewerOf(req));
 };
 
 export const markPaid = async (id, req) => {
@@ -369,7 +450,7 @@ export const markPaid = async (id, req) => {
     prisma.payrollRecord.updateMany({ where: { payrollRunId: id }, data: { status: 'PAID', paidAt: now } }),
   ]);
   await createAuditLog(req.user.id, 'UPDATE', 'payroll_runs', id, { status: 'APPROVED' }, { status: 'PAID' }, req);
-  return getRun(id);
+  return getRun(id, viewerOf(req));
 };
 
 export const deleteDraft = async (id, req) => {
@@ -385,7 +466,7 @@ export const deleteDraft = async (id, req) => {
 // ---------------------------------------------------------------------------
 
 const payslipInclude = {
-  payrollRun: { select: { month: true, year: true, status: true, approvedAt: true } },
+  payrollRun: { select: { month: true, year: true, status: true, approvedAt: true, publishedAt: true } },
   employee: {
     select: {
       id: true, employeeId: true, firstName: true, lastName: true, hireDate: true, bankName: true, bankAccountNumber: true,
@@ -410,7 +491,7 @@ const companyInfo = async () => {
 /** Payslips are only visible once the run is approved. */
 export const myPayslips = async (employeeId) => {
   const records = await prisma.payrollRecord.findMany({
-    where: { employeeId, status: { in: ['APPROVED', 'PAID'] }, payrollRunId: { not: null } },
+    where: { employeeId, status: { in: ['APPROVED', 'PAID'] }, payrollRun: { publishedAt: { not: null } } },
     include: payslipInclude,
     orderBy: { payPeriodStart: 'desc' },
   });
@@ -418,11 +499,17 @@ export const myPayslips = async (employeeId) => {
   return records.map((r) => presentPayslip(r, company));
 };
 
-export const getPayslip = async (recordId, { requesterEmployeeId, isAdmin }) => {
+// isAdmin = payroll staff (Admin/HR) opening any payslip; adminViewer = the caller is an Admin user
+export const getPayslip = async (recordId, { requesterEmployeeId, isAdmin, adminViewer = true }) => {
   const r = await prisma.payrollRecord.findUnique({ where: { id: recordId }, include: payslipInclude });
   if (!r) throw new NotFoundError('Payslip not found');
-  if (!isAdmin) {
-    if (r.employeeId !== requesterEmployeeId || !['APPROVED', 'PAID'].includes(r.status)) throw new NotFoundError('Payslip not found');
+  if (isAdmin) {
+    if (!adminViewer) {
+      const owner = await prisma.employee.findUnique({ where: { id: r.employeeId }, select: { user: { select: { role: true } } } });
+      if (owner?.user?.role === 'ADMIN') throw new NotFoundError('Payslip not found');
+    }
+  } else if (r.employeeId !== requesterEmployeeId || !['APPROVED', 'PAID'].includes(r.status) || !r.payrollRun?.publishedAt) {
+    throw new NotFoundError('Payslip not found');
   }
   return presentPayslip(r, await companyInfo());
 };
@@ -455,8 +542,9 @@ export const saveBankDetails = async (employeeId, body, req) => {
   return updated;
 };
 
-export const yearlyReport = async (year) => {
-  const runs = await prisma.payrollRun.findMany({ where: { year }, orderBy: { month: 'asc' } });
+export const yearlyReport = async (year, viewer = null) => {
+  const runs = await listRuns({ year }, viewer);
+  runs.sort((a, b) => a.month - b.month);
   return {
     year,
     months: runs.map((r) => ({ id: r.id, month: r.month, status: r.status, employees: r.employeeCount, gross: r.totalGross, deductions: r.totalDeductions, net: r.totalNet })),
