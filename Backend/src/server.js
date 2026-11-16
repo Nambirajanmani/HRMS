@@ -30,7 +30,9 @@ import searchRoutes from './routes/searchRoutes.js';
 import lifecycleRoutes from './routes/lifecycleRoutes.js';
 import attendanceRequestRoutes from './routes/attendanceRequestRoutes.js';
 import recruitmentRoutes from './routes/recruitmentRoutes.js';
+import teamRoutes from './routes/teamRoutes.js';
 import { startAlertSchedule } from './services/alertsService.js';
+import './services/delegationService.js'; // registers delegate routing and delegated team scope
 
 // Import route files dynamically with guards so missing/invalid modules don't crash startup
 let authRoutes = null;
@@ -206,6 +208,7 @@ app.use('/api/notifications', notificationRoutes);
 app.use('/api/search', searchRoutes);
 app.use('/api/attendance-requests', attendanceRequestRoutes);
 app.use('/api/recruitment', recruitmentRoutes);
+app.use('/api/team', teamRoutes);
 app.use('/api/payroll', payrollRoutes);
 // app.use('/api/documents', documentRoutes);
 if (leavePolicyRoutes) app.use('/api/leave-policies', leavePolicyRoutes);

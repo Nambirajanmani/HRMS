@@ -21,6 +21,7 @@ import { ensureChecklist, defaultProbationEnd, assertOffboardingReady } from './
 import { recordManagerChange, resolveEffectiveDate } from './reportingService.js';
 import { notifyHr } from './alertsService.js';
 import { cancelRequest as cancelLeaveRequest } from './leaveService.js';
+import { rerouteOpenRequests, rerouteApprovalsOf } from './delegationService.js';
 
 export const WORKING_STATUSES = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
 const EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN', 'CONSULTANT'];
@@ -450,6 +451,7 @@ export const updateEmployee = async (id, data, req, { allowDuplicateName = false
   });
 
   await createAuditLog(req.user.id, 'UPDATE', 'employees', id, existing, employee, req);
+  if (managerChanged) await rerouteOpenRequests(id); // waiting requests follow the new manager
   return employee;
 };
 
@@ -483,6 +485,7 @@ export const deactivateEmployee = async (id, body, req) => {
   });
   await createAuditLog(req.user.id, 'UPDATE', 'employees', id,
     { employmentStatus: existing.employmentStatus }, { employmentStatus: 'INACTIVE', reason, loginDisabled: true }, req);
+  await rerouteApprovalsOf(id); // anything waiting for them as a manager moves on
   return employee;
 };
 
@@ -578,6 +581,7 @@ export const exitEmployee = async (id, body, req) => {
       employmentStatus: 'TERMINATED', exitType: input.exitType, lastWorkingDay: input.lastWorkingDay, leaveCancelled, attendanceRequestsClosed: requestsClosed,
       reason: input.reason, loginDisabled: true, departmentHeadCleared: existing.managedDepartments.map((d) => d.name),
     }, req);
+  await rerouteApprovalsOf(id); // anything waiting for them as a manager moves on
   return employee;
 };
 

@@ -5,6 +5,7 @@ import prisma from '../config/prisma.js';
 import { NotFoundError, ValidationError, AuthorizationError } from '../utils/errors.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { loadRules, todayLocal } from './attendanceEngine.js';
+import { rerouteOpenRequests } from './delegationService.js';
 
 const WORKING = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
 const ymd = (d) => (d ? new Date(d).toISOString().slice(0, 10) : null);
@@ -106,6 +107,7 @@ export const reassignManager = async (body, req) => {
     await createAuditLog(req.user.id, 'UPDATE', 'employees', e.id, { managerId: e.managerId },
       { managerId: input.toManagerId, effectiveDate: effective, reason: input.reason, action: 'manager changed' }, req);
   }
+  for (const e of toMove) await rerouteOpenRequests(e.id);
   return { moved: toMove.length, skipped: ids.length - toMove.length, effectiveDate: effective };
 };
 

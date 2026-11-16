@@ -30,6 +30,11 @@ import Lifecycle from './pages/Lifecycle/Lifecycle';
 import OrgChart from './pages/Org/OrgChart';
 import TeamLeave from './pages/Leave/TeamLeave';
 import Recruitment from './pages/Recruitment/Recruitment';
+import MyTeam from './pages/Team/MyTeam';
+import TeamAttendance from './pages/Team/TeamAttendance';
+import TeamCalendar from './pages/Team/TeamCalendar';
+import TeamDashboard from './pages/Team/TeamDashboard';
+import TeamReports from './pages/Team/TeamReports';
 import Documents from './pages/Documents/Documents';
 import AuditLog from './pages/Audit/AuditLog';
 import Notifications from './pages/Notifications/Notifications';
@@ -211,6 +216,46 @@ function App() {
             element={
               <ProtectedRoute permission={'recruitment.view'}>
                 <Recruitment />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/team"
+            element={
+              <ProtectedRoute permission={'team.view'}>
+                <TeamDashboard />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/team/reports"
+            element={
+              <ProtectedRoute permission={'team.reports'}>
+                <TeamReports />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/team/members"
+            element={
+              <ProtectedRoute permission={'team.view'}>
+                <MyTeam />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/team/attendance"
+            element={
+              <ProtectedRoute permission={'team.view'}>
+                <TeamAttendance />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/team/calendar"
+            element={
+              <ProtectedRoute permission={'team.view'}>
+                <TeamCalendar />
               </ProtectedRoute>
             }
           />

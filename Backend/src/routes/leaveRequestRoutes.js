@@ -12,9 +12,10 @@ import express from 'express';
 import prisma from '../config/prisma.js';
 import { authenticate, requirePermission } from '../middleware/auth.js';
 import { can } from '../config/permissions.js';
+import { myTeamIds } from '../utils/team.js';
 import { AuthorizationError, NotFoundError, ValidationError } from '../utils/errors.js';
 import {
-  listRequests, myRequests, leaveCalendar, createRequest, decideRequest, cancelRequest, teamRequests,
+  listRequests, myRequests, leaveCalendar, createRequest, decideRequest, cancelRequest, teamRequests, decideCancellation,
 } from '../services/leaveService.js';
 
 const router = express.Router();
@@ -64,8 +65,8 @@ router.get('/my-history', authenticate, requirePermission('leave.view.own'), wra
 // Requests where the caller is the first approver (their direct reports)
 router.get('/team', authenticate, requirePermission('leave.approve.team'), wrap(async (req, res) => {
   if (!req.user.employee?.id) return res.json({ status: 'success', data: { requests: [], pending: 0 } });
-  const view = req.query.view === 'history' ? 'history' : 'pending';
-  res.json({ status: 'success', data: await teamRequests(req.user.employee.id, { view }) });
+  const view = ['history', 'cancellations'].includes(req.query.view) ? req.query.view : 'pending';
+  res.json({ status: 'success', data: await teamRequests(req.user.employee.id, { view, teamIds: await myTeamIds(req) }) });
 }));
 
 router.get('/calendar', authenticate, requirePermission('leave.view'), wrap(async (req, res) => {
@@ -108,8 +109,13 @@ router.post('/:id/approve-reject', authenticate, requirePermission('leave.approv
 
 const cancel = wrap(async (req, res) => {
   const request = await cancelRequest(req.params.id, req.body, req, { isAdmin: can(req.user.role, 'leave.approve') });
-  res.json({ status: 'success', message: 'Leave request cancelled', data: { request } });
+  res.json({ status: 'success', message: request.cancellationPending ? 'Cancellation requested; your manager will review it' : 'Leave request cancelled', data: { request } });
 });
+// The first approver (or HR/Admin) decides a request to cancel approved leave: { action, comment }
+router.post('/:id/cancel-decision', authenticate, requirePermission('leave.approve', 'leave.approve.team'), wrap(async (req, res) => {
+  const request = await decideCancellation(req.params.id, req.body, req);
+  res.json({ status: 'success', message: request.status === 'CANCELLED' ? 'Leave cancelled and balance restored' : 'Cancellation refused', data: { request } });
+}));
 router.post('/:id/cancel', authenticate, requirePermission('leave.request', 'leave.approve'), cancel);
 router.delete('/:id', authenticate, requirePermission('leave.request', 'leave.approve'), cancel);
 

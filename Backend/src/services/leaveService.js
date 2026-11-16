@@ -26,6 +26,8 @@ import logger from '../utils/logger.js';
 import { can } from '../config/permissions.js';
 import { like } from '../utils/dbText.js';
 import { assertNotOwnRecord } from '../utils/guards.js';
+import { firstApprover } from './approverService.js';
+import { getSettings } from './settingsStore.js';
 
 const WORKING = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
 const NO_BALANCE_TYPES = ['UNPAID'];
@@ -123,11 +125,15 @@ export const allocateYear = async ({ year, policyIds, employeeIds }, req) => {
       select: { id: true, hireDate: true },
     }),
   ]);
+  // one query for what already exists, instead of one per employee and leave type
+  const existing = new Set((await prisma.leaveBalance.findMany({
+    where: { year, employeeId: { in: employees.map((e) => e.id) }, policyId: { in: policies.map((p) => p.id) } },
+    select: { employeeId: true, policyId: true },
+  })).map((b) => `${b.employeeId}|${b.policyId}`));
   let created = 0;
   for (const e of employees) {
     for (const p of policies) {
-      const exists = await prisma.leaveBalance.findUnique({ where: { employeeId_policyId_year: { employeeId: e.id, policyId: p.id, year } } });
-      if (exists) continue;
+      if (existing.has(`${e.id}|${p.id}`)) continue;
       await ensureBalance(e, p, year);
       created += 1;
     }
@@ -237,22 +243,14 @@ const fmt = (d) => d.toISOString().slice(0, 10);
 //   A Manager's own leave -> straight to HR
 //   HR's own leave (and an Admin's) -> stage ADMIN: only an Admin decides
 // ---------------------------------------------------------------------------
-const APPROVER_ROLES = ['ADMIN', 'HR', 'MANAGER']; // roles that can use the admin portal to act as a manager
 
-export const routeFor = async (employeeId) => {
-  const e = await prisma.employee.findUnique({
-    where: { id: employeeId },
-    select: {
-      user: { select: { role: true } },
-      manager: { select: { id: true, employmentStatus: true, user: { select: { role: true, isActive: true } } } },
-    },
-  });
-  const role = e?.user?.role;
-  if (role === 'HR' || role === 'ADMIN') return { stage: 'ADMIN', approverEmployeeId: null };
-  if (role === 'MANAGER') return { stage: 'HR', approverEmployeeId: null };
-  const m = e?.manager;
-  const usable = m && WORKING.includes(m.employmentStatus) && m.user?.isActive && APPROVER_ROLES.includes(m.user.role);
-  return usable ? { stage: 'MANAGER', approverEmployeeId: m.id } : { stage: 'HR', approverEmployeeId: null };
+export const routeFor = async (employeeId, { onDate = null } = {}) => {
+  const first = await firstApprover(employeeId, { onDate });
+  if (first.requesterRole === 'HR' || first.requesterRole === 'ADMIN') return { stage: 'ADMIN', approverEmployeeId: null, via: 'staff' };
+  if (first.requesterRole === 'MANAGER') return { stage: 'HR', approverEmployeeId: null, via: 'manager-own' };
+  return first.approverEmployeeId
+    ? { stage: 'MANAGER', approverEmployeeId: first.approverEmployeeId, via: first.via }
+    : { stage: 'HR', approverEmployeeId: null, via: first.via };
 };
 
 const usersWithRoles = (roles, excludeUserId) => prisma.user.findMany({
@@ -313,6 +311,13 @@ export const createRequest = async (body, req, { isAdmin }) => {
   if (!isAdmin && input.startDate < earliest) throw new ValidationError('Leave more than 30 days in the past must be entered by an Admin', null, 'TOO_FAR_BACK');
   await assertMonthOpen(input.startDate, input.endDate);
 
+  const minNotice = (await getSettings(['approvals.minNoticeDays']))['approvals.minNoticeDays'];
+  if (!isAdmin && minNotice > 0 && !['SICK', 'EMERGENCY'].includes(policy.leaveType)) {
+    const earliestStart = ymdOf(new Date(dayKey(today).getTime() + minNotice * DAY));
+    if (input.startDate < earliestStart) {
+      throw new ValidationError(`${policy.name} must be requested at least ${minNotice} day(s) in advance (from ${earliestStart}). For urgent leave, ask HR.`, null, 'NOTICE_TOO_SHORT');
+    }
+  }
   const days = await countLeaveDays(input.startDate, input.endDate, rules);
   if (days === 0) throw new ValidationError('Those dates are all weekly offs or holidays, so no leave is needed', null, 'NO_WORKING_DAYS');
 
@@ -339,7 +344,7 @@ export const createRequest = async (body, req, { isAdmin }) => {
     }
   }
 
-  const route = await routeFor(employeeId);
+  const route = await routeFor(employeeId, { onDate: input.startDate });
   const request = await prisma.leaveRequest.create({
     data: {
       employeeId, policyId: policy.id, startDate: dayKey(input.startDate), endDate: dayKey(input.endDate),
@@ -472,6 +477,20 @@ export const cancelRequest = async (id, body, req, { isAdmin }) => {
   }
   const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
   if (isAdmin && !own && reason.length < 3) throw new ValidationError('A reason is required', null, 'COMMENT_REQUIRED');
+
+  // Manager portal: an employee cancelling APPROVED leave that went through a manager asks that
+  // manager (or whoever approves for them now). Without a usable approver it is cancelled at once.
+  if (own && !isAdmin && request.status === 'APPROVED' && request.approverEmployeeId && !body?.__approvedCancellation) {
+    if (request.cancelRequestedAt) throw new ValidationError('Cancellation has already been requested', null, 'ALREADY_REQUESTED');
+    const first = await firstApprover(request.employeeId);
+    if (first.approverEmployeeId) {
+      if (reason.length < 3) throw new ValidationError('Give a reason for cancelling', null, 'COMMENT_REQUIRED');
+      const updated = await prisma.leaveRequest.update({ where: { id }, data: { cancelRequestedAt: new Date(), cancelRequestReason: reason }, include: requestInclude });
+      await createAuditLog(req.user.id, 'UPDATE', 'leave_requests', id, { status: 'APPROVED' }, { cancellationRequested: true, reason }, req);
+      await notifyStage('MANAGER', first.approverEmployeeId, `${request.employee.firstName} ${request.employee.lastName} asked to cancel approved ${request.policy.name} (${fmt(request.startDate)} to ${fmt(request.endDate)})`, { leaveRequestId: id }, req.user.id);
+      return { ...updated, cancellationPending: true };
+    }
+  }
   await assertMonthOpen(fmt(request.startDate), fmt(request.endDate));
 
   const updated = await prisma.$transaction(async (tx) => {
@@ -483,12 +502,12 @@ export const cancelRequest = async (id, body, req, { isAdmin }) => {
     }
     return tx.leaveRequest.update({
       where: { id },
-      data: { status: 'CANCELLED', cancelledAt: new Date(), cancellationReason: reason || null },
+      data: { status: 'CANCELLED', cancelledAt: new Date(), cancellationReason: reason || null, cancelRequestedAt: null },
       include: requestInclude,
     });
   });
   await createAuditLog(req.user.id, 'UPDATE', 'leave_requests', id, { status: request.status }, { status: 'CANCELLED', reason, balanceRestored: request.status === 'APPROVED' }, req);
-  if (!own) await notify(request.employee.userId, `Your ${request.policy.name} (${fmt(request.startDate)} to ${fmt(request.endDate)}) was cancelled by an Admin${reason ? `: ${reason}` : ''}`, { leaveRequestId: id, status: 'CANCELLED' }, req);
+  if (!own) await notify(request.employee.userId, `Your ${request.policy.name} (${fmt(request.startDate)} to ${fmt(request.endDate)}) was cancelled${reason ? `: ${reason}` : ''}`, { leaveRequestId: id, status: 'CANCELLED' }, req);
   return updated;
 };
 
@@ -525,13 +544,70 @@ const managerDecision = async (request, input, req) => {
 };
 
 // Requests where the caller is the first approver (their team)
-export const teamRequests = async (approverEmployeeId, { view = 'pending' } = {}) => {
+// Inbox for the first approver. view: pending | history | cancellations
+export const teamRequests = async (approverEmployeeId, { view = 'pending', teamIds = [] } = {}) => {
   const where = view === 'pending'
     ? { approverEmployeeId, status: 'PENDING', stage: 'MANAGER' }
-    : { approverEmployeeId, OR: [{ managerDecision: { not: null } }, { status: { not: 'PENDING' } }] };
-  const requests = await prisma.leaveRequest.findMany({ where, include: requestInclude, orderBy: [{ startDate: view === 'pending' ? 'asc' : 'desc' }], take: 100 });
-  const pending = await prisma.leaveRequest.count({ where: { approverEmployeeId, status: 'PENDING', stage: 'MANAGER' } });
-  return { requests, pending };
+    : view === 'cancellations'
+      ? { employeeId: { in: teamIds }, status: 'APPROVED', cancelRequestedAt: { not: null } }
+      : { approverEmployeeId, OR: [{ managerDecision: { not: null } }, { status: { not: 'PENDING' } }] };
+  const requests = await prisma.leaveRequest.findMany({ where, include: requestInclude, orderBy: [{ startDate: view === 'history' ? 'desc' : 'asc' }], take: 100 });
+  const [pending, cancellations] = await Promise.all([
+    prisma.leaveRequest.count({ where: { approverEmployeeId, status: 'PENDING', stage: 'MANAGER' } }),
+    prisma.leaveRequest.count({ where: { employeeId: { in: teamIds }, status: 'APPROVED', cancelRequestedAt: { not: null } } }),
+  ]);
+  return { requests: view === 'history' ? requests : await withContext(requests), pending, cancellations };
+};
+
+// For each request: the employee's balance for that leave type and who else in the same team is away
+const withContext = async (requests) => {
+  if (!requests.length) return requests;
+  const threshold = (await getSettings(['approvals.clashThreshold']))['approvals.clashThreshold'];
+  const out = [];
+  for (const r of requests) {
+    const year = r.startDate.getUTCFullYear();
+    const [balance, emp] = await Promise.all([
+      prisma.leaveBalance.findUnique({ where: { employeeId_policyId_year: { employeeId: r.employeeId, policyId: r.policyId, year } } }),
+      prisma.employee.findUnique({ where: { id: r.employeeId }, select: { managerId: true } }),
+    ]);
+    const away = emp?.managerId ? await prisma.leaveRequest.findMany({
+      where: {
+        id: { not: r.id }, status: { in: ['APPROVED', 'PENDING'] }, employee: { managerId: emp.managerId, NOT: { id: r.employeeId } },
+        startDate: { lte: r.endDate }, endDate: { gte: r.startDate },
+      },
+      select: { status: true, startDate: true, endDate: true, employee: { select: { firstName: true, lastName: true } } },
+    }) : [];
+    const people = [...new Map(away.map((a) => [`${a.employee.firstName} ${a.employee.lastName}`, a])).values()]
+    out.push({
+      ...r,
+      balance: balance ? { remaining: balance.remaining, used: balance.used, allocated: balance.allocated + balance.carryForward } : null,
+      alsoAway: people.map((a) => ({ name: `${a.employee.firstName} ${a.employee.lastName}`, status: a.status, from: fmt(a.startDate), to: fmt(a.endDate) })),
+      clash: people.length >= threshold,
+    });
+  }
+  return out;
+};
+
+// The first approver (or HR/Admin) decides a request to cancel approved leave
+export const decideCancellation = async (id, body, req) => {
+  const action = body?.action;
+  const comment = typeof body?.comment === 'string' ? body.comment.trim() : '';
+  if (!['APPROVE', 'REJECT'].includes(action)) throw new ValidationError('action must be APPROVE or REJECT', null, 'VALIDATION_FAILED');
+  const request = await prisma.leaveRequest.findUnique({ where: { id }, include: { ...requestInclude, policy: true } });
+  if (!request) throw new NotFoundError('Leave request not found');
+  if (request.status !== 'APPROVED' || !request.cancelRequestedAt) throw new ValidationError('No cancellation is waiting for this request', null, 'NO_CANCELLATION');
+  if (request.employee.userId === req.user.id) throw new AuthorizationError('You cannot decide your own request', null, 'OWN_REQUEST');
+  const first = await firstApprover(request.employeeId);
+  const isApprover = !!req.user.employee?.id && first.approverEmployeeId === req.user.employee.id;
+  if (!isApprover && !can(req.user.role, 'leave.approve')) throw new AuthorizationError('This cancellation is not waiting for you', null, 'NOT_YOUR_REQUEST');
+  if (action === 'REJECT') {
+    if (comment.length < 3) throw new ValidationError('Please give a reason for refusing the cancellation', null, 'COMMENT_REQUIRED');
+    const updated = await prisma.leaveRequest.update({ where: { id }, data: { cancelRequestedAt: null, cancelRequestReason: null }, include: requestInclude });
+    await createAuditLog(req.user.id, 'REJECT', 'leave_requests', id, { cancellationRequested: true }, { cancellation: 'refused', comment }, req);
+    await notify(request.employee.userId, `Your request to cancel ${request.policy.name} (${fmt(request.startDate)} to ${fmt(request.endDate)}) was refused: ${comment}`, { leaveRequestId: id }, req);
+    return updated;
+  }
+  return cancelRequest(id, { reason: `Cancellation approved${comment ? `: ${comment}` : ''} (employee: ${request.cancelRequestReason || 'no reason given'})`, __approvedCancellation: true }, req, { isAdmin: true });
 };
 
 export const listRequests = async ({ status, stage, departmentId, employeeId, policyId, from, to, search, page = 1, limit = 20 }) => {
@@ -609,6 +685,7 @@ export const myRequests = async (employeeId) => {
   return requests.map((r) => ({
     id: r.id, status: r.status, startDate: r.startDate, endDate: r.endDate, reason: r.reason,
     leaveType: r.policy.leaveType, policyName: r.policy.name, numberOfDays: r.days, days: r.days,
-    decisionComment: r.decisionComment, appliedAt: r.appliedAt,
+    decisionComment: r.decisionComment, appliedAt: r.appliedAt, stage: r.stage,
+    cancelRequestedAt: r.cancelRequestedAt, cancellationReason: r.cancellationReason,
   }));
 };

@@ -192,9 +192,10 @@ const resolveDay = (employee, ymd, record, ctx, rules, today) => {
   return { status: 'ABSENT' };
 };
 
-const employeeWhere = ({ departmentId, employeeId, search }) => ({
+const employeeWhere = ({ departmentId, employeeId, employeeIds, search }) => ({
   ...(departmentId && { departmentId }),
   ...(employeeId && { id: employeeId }),
+  ...(employeeIds && { id: { in: employeeIds } }), // team views
   // current employees, plus people who exited (shown only for days they were employed)
   employmentStatus: { in: [...WORKING, 'TERMINATED'] },
   ...(search && {
@@ -269,9 +270,14 @@ const monthBounds = (ym) => {
 };
 
 export const monthlyView = async (ym, filters = {}) => {
+  const { first, last } = monthBounds(ym);
+  return { month: ym, ...(await rangeView(first, last, filters)) };
+};
+
+// Any date range (team reports, dashboard trend). Also returns a per-day roll-up in `trend`.
+export const rangeView = async (first, last, filters = {}) => {
   const rules = await loadRules();
   const today = todayLocal(rules);
-  const { first, last } = monthBounds(ym);
   const employees = (await prisma.employee.findMany({
     where: employeeWhere(filters), select: employeeSelect, orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
   })).filter((e) => keyOf(e.hireDate) <= last && (!e.terminationDate || keyOf(e.terminationDate) >= first));
@@ -285,6 +291,7 @@ export const monthlyView = async (ym, filters = {}) => {
 
   const days = [];
   for (let d = first; d <= last; d = addDays(d, 1)) days.push(d);
+  const trendBy = new Map(days.map((d) => [d, { date: d, attended: 0, late: 0, absent: 0, onLeave: 0, expected: 0 }]));
 
   const rows = employees.map((e) => {
     const counts = { PRESENT: 0, LATE: 0, HALF_DAY: 0, WORK_FROM_HOME: 0, ABSENT: 0, ON_LEAVE: 0, HOLIDAY: 0, WEEKLY_OFF: 0 };
@@ -298,7 +305,15 @@ export const monthlyView = async (ym, filters = {}) => {
       const { status } = resolveDay(e, d, rec, ctx, rules, today);
       if (status === 'NOT_CHECKED_IN' || status === 'UPCOMING') continue;
       if (status in counts) counts[status] += 1;
-      if (!['HOLIDAY', 'WEEKLY_OFF'].includes(status)) workingDays += 1;
+      if (!['HOLIDAY', 'WEEKLY_OFF'].includes(status)) {
+        workingDays += 1;
+        const t = trendBy.get(d);
+        t.expected += 1;
+        if (['PRESENT', 'LATE', 'WORK_FROM_HOME', 'HALF_DAY'].includes(status)) t.attended += 1;
+        if (status === 'LATE') t.late += 1;
+        if (status === 'ABSENT') t.absent += 1;
+        if (status === 'ON_LEAVE') t.onLeave += 1;
+      }
       hours += rec?.hoursWorked || 0;
       if (rec?.source === 'MANUAL') corrections += 1;
       if (rec?.notes === 'No check-out recorded') missingCheckOut += 1;
@@ -329,7 +344,8 @@ export const monthlyView = async (ym, filters = {}) => {
     ...d, attendancePercent: d.workingDays ? Math.round(((d.attendedDays + d.onLeave) / d.workingDays) * 1000) / 10 : null,
   }));
 
-  return { month: ym, first, last, asOf: today < last ? today : last, timeZone: rules.timeZone, rows, departments };
+  const trend = [...trendBy.values()].filter((t) => t.expected > 0);
+  return { first, last, asOf: today < last ? today : last, timeZone: rules.timeZone, rows, departments, trend };
 };
 
 export const employeeMonthView = async (employeeId, ym) => {

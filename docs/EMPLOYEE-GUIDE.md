@@ -15,7 +15,7 @@ For employees using the HRMS employee portal.
   - You're **late** if you check in after the set start time plus grace minutes.
   - Working less than the half-day hours counts as a **half day**.
   - Working less than the absent hours counts as **absent**.
-- **Forgot to check in or out, or a time is wrong?** Use **Request a correction** on the Attendance page, for any day in the last 30 days. HR approves or rejects it, and you are notified. For older days, ask HR.
+- **Forgot to check in or out, or a time is wrong?** Use **Request a correction** on the Attendance page, for any day in the last 30 days. Your **manager** approves or rejects it (HR does, if you have no manager), and you are notified. For older days, ask HR.
 
 ## Leave
 
@@ -25,7 +25,7 @@ For employees using the HRMS employee portal.
 - **Your balance** shows days available, used and waiting for approval. You can't ask for more than you have left.
 - **Who approves:** your **manager** approves first, then **HR** gives the final approval. If you have no manager, it goes straight to HR.
 - **Decisions:** you get a notification at each step. A rejection includes a comment.
-- **Cancelling:** you can cancel a pending request, or an approved one before it starts.
+- **Cancelling:** **Withdraw** a request that is still waiting. For approved leave that hasn't started, **Ask to cancel**: your manager agrees (and the days return to your balance) or keeps the leave.
 
 ## Payslips
 
@@ -35,7 +35,10 @@ For employees using the HRMS employee portal.
 
 ## Your profile
 
-**Profile** shows your details and lets you change your password. To change other details, such as your phone number, address or bank account, contact HR.
+**Your Profile** (top-right menu) shows your details and lets you change your password.
+
+- **You can update:** your phone number, address, emergency contact, marital status and a short bio, under **My contact details**.
+- **Anything else**, such as your name, bank account or job details: contact HR.
 
 ## Notifications
 

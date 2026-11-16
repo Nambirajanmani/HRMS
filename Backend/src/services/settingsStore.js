@@ -17,6 +17,7 @@ export const SETTING_CATEGORIES = {
   attendance: 'Attendance rules',
   payroll: 'Payroll',
   employment: 'Employment',
+  approvals: 'Approvals',
   security: 'Security',
 };
 
@@ -137,6 +138,27 @@ export const SETTING_DEFINITIONS = {
     category: 'employment', label: 'Notice period (days)', type: 'number', default: 30, // (CONFIRM)
     help: 'Suggested last working day when a resignation is recorded.',
     schema: z.number().int().min(0).max(180),
+  },
+
+  // ---- Approvals (Manager portal; CONFIRM) ----
+  'approvals.reminderDays': {
+    category: 'approvals', label: 'Remind the approver after (days waiting)', type: 'number', default: 2,
+    schema: z.number().int().min(1).max(30),
+  },
+  'approvals.escalateDays': {
+    category: 'approvals', label: 'Send to HR after (days waiting)', type: 'number', default: 5,
+    help: 'A request still waiting for a manager after this many days moves to HR.',
+    schema: z.number().int().min(1).max(60),
+  },
+  'approvals.clashThreshold': {
+    category: 'approvals', label: 'Warn when this many others in the team are away', type: 'number', default: 2,
+    help: 'Shown to the manager as a clash warning. Requests are never blocked.',
+    schema: z.number().int().min(1).max(50),
+  },
+  'approvals.minNoticeDays': {
+    category: 'approvals', label: 'Minimum notice for planned leave (days)', type: 'number', default: 0,
+    help: '0 = no minimum. Never applies to sick or emergency leave, or to leave entered by HR.',
+    schema: z.number().int().min(0).max(90),
   },
 
   // ---- Security ----

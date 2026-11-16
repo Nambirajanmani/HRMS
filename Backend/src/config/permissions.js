@@ -61,6 +61,7 @@ export const PERMISSIONS = {
   'leave.view': ADMIN_HR,           // all requests
   'leave.view.own': EVERYONE,
   'leave.request': EVERYONE,
+  'profile.update.own': EVERYONE,   // own phone, address, emergency contact, marital status, bio (not name, job, pay or bank)
   'leave.approve': ADMIN_HR,        // final approval (never your own)
   'leave.override': ADMIN,          // decide without the manager step / allow negative balance
   'leave.approve.team': ['ADMIN', 'HR', 'MANAGER'], // first-level approval of your own direct reports' requests
@@ -80,6 +81,13 @@ export const PERMISSIONS = {
   'payroll.submit': ADMIN_HR,       // send a prepared run to Admin for approval
   'payroll.approve': ADMIN,         // final approval & lock, reopen, mark paid
   'payroll.payslip.own': EVERYONE,
+
+  // Manager portal: everything below is limited on the server to the caller's own team
+  // (src/utils/team.js). Admin and HR may use them too when they manage people.
+  'team.view': ['ADMIN', 'HR', 'MANAGER'],              // team list, limited profiles, team attendance & calendar
+  'team.attendance.approve': ['ADMIN', 'HR', 'MANAGER'], // decide the team's attendance correction requests
+  'team.reports': ['ADMIN', 'HR', 'MANAGER'],           // team reports
+  'team.delegate': ['ADMIN', 'HR', 'MANAGER'],          // nominate a stand-in while on leave
 
   // Recruitment
   'recruitment.view': ADMIN_HR,

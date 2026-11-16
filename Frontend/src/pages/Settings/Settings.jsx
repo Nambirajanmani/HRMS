@@ -8,7 +8,7 @@ import {
   BanknotesIcon,
   ShieldCheckIcon,
   KeyIcon,
-  BriefcaseIcon, UserGroupIcon } from '@heroicons/react/24/outline'
+  BriefcaseIcon, UserGroupIcon, CheckBadgeIcon } from '@heroicons/react/24/outline'
 import { settingsAPI } from '../../services/api'
 import { useAuth } from '../../contexts/AuthContext'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
@@ -26,11 +26,12 @@ const TABS = [
   { id: 'holidays', name: 'Holidays', icon: CalendarDaysIcon, description: 'Company holiday list by year.' },
   { id: 'payroll', name: 'Payroll', icon: BanknotesIcon, description: 'Pay cycle, payday and standard deductions.' },
   { id: 'employment', name: 'Employment', icon: UserGroupIcon, description: 'Probation length and notice period.' },
+  { id: 'approvals', name: 'Approvals', icon: CheckBadgeIcon, description: 'Reminders and escalation for waiting requests, team clash warning and minimum leave notice.' },
   { id: 'security', name: 'Security', icon: ShieldCheckIcon, description: 'Password rules, account lockout and session length.' },
   { id: 'permissions', name: 'Roles & permissions', icon: KeyIcon, description: 'Which role can do what.' }
 ]
 
-const FORM_TABS = ['company', 'attendance', 'payroll', 'employment', 'security']
+const FORM_TABS = ['company', 'attendance', 'payroll', 'employment', 'approvals', 'security']
 
 const Settings = () => {
   const [activeTab, setActiveTab] = useState('company')

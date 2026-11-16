@@ -22,8 +22,9 @@ const AttendanceRequestsTab = ({ departments = [], timeZone }) => {
   const queryClient = useQueryClient()
   const [status, setStatus] = useState('PENDING')
   const [departmentId, setDepartmentId] = useState('')
+  const [stage, setStage] = useState('HR') // employees' requests to their managers are decided by the manager
   const [rejecting, setRejecting] = useState(null)
-  const params = { status, ...(departmentId && { departmentId }) }
+  const params = { status, ...(stage && { stage }), ...(departmentId && { departmentId }) }
   const { data, isLoading } = useQuery(['attendance-requests', params], () => attendanceRequestAPI.list(params), { keepPreviousData: true })
   const rows = data?.data?.requests || []
 
@@ -44,6 +45,13 @@ const AttendanceRequestsTab = ({ departments = [], timeZone }) => {
         <label className="text-xs font-medium text-gray-600 flex flex-col gap-1">Status
           <select value={status} onChange={(e) => setStatus(e.target.value)} className={inputClass}>
             {['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED', 'ALL'].map((s) => <option key={s} value={s}>{s === 'ALL' ? 'All' : s.charAt(0) + s.slice(1).toLowerCase()}</option>)}
+          </select>
+        </label>
+        <label className="text-xs font-medium text-gray-600 flex flex-col gap-1">Decided by
+          <select value={stage} onChange={(e) => setStage(e.target.value)} className={inputClass}>
+            <option value="HR">HR</option>
+            <option value="MANAGER">Their manager</option>
+            <option value="">Anyone</option>
           </select>
         </label>
         <label className="text-xs font-medium text-gray-600 flex flex-col gap-1">Department

@@ -10,7 +10,8 @@ import { loadRules, todayLocal, dayKey } from './attendanceEngine.js';
 import { checkCorrection, applyCorrection } from './attendanceCorrection.js';
 import { assertNotOwnRecord, assertNotAdminRecord } from '../utils/guards.js';
 import { like } from '../utils/dbText.js';
-import { PERMISSIONS } from '../config/permissions.js';
+import { PERMISSIONS, can } from '../config/permissions.js';
+import { firstApprover } from './approverService.js';
 import logger from '../utils/logger.js';
 
 export const REQUEST_TYPES = ['MISSING_CHECKOUT', 'MISSED_CHECKIN', 'WRONG_TIME', 'WORK_FROM_HOME', 'OTHER'];
@@ -72,13 +73,21 @@ export const createRequest = async (body, req) => {
   const open = await prisma.attendanceRequest.findFirst({ where: { employeeId, date: dayKey(input.date), status: 'PENDING' } });
   if (open) throw new ValidationError('You already have a pending request for that day. Cancel it first to send a new one.', null, 'DUPLICATE_REQUEST');
 
+  // Routing (Manager portal rule 5): an employee's request goes to their manager, whose decision
+  // is final; Managers', HR's and Admins' own requests, and people without a usable manager -> HR
+  const first = await firstApprover(employeeId, { onDate: today });
+  const toManager = first.requesterRole === 'EMPLOYEE' && first.approverEmployeeId;
   const request = await prisma.attendanceRequest.create({
-    data: { employeeId, date: dayKey(input.date), type: input.type, requestedStatus: input.requestedStatus, checkIn: input.checkIn, checkOut: input.checkOut, reason: input.reason },
+    data: {
+      employeeId, date: dayKey(input.date), type: input.type, requestedStatus: input.requestedStatus, checkIn: input.checkIn, checkOut: input.checkOut, reason: input.reason,
+      stage: toManager ? 'MANAGER' : 'HR', approverEmployeeId: toManager ? first.approverEmployeeId : null,
+    },
     include,
   });
   await createAuditLog(req.user.id, 'CREATE', 'attendance_requests', request.id, null,
     { date: input.date, type: input.type, checkIn: input.checkIn, checkOut: input.checkOut, reason: input.reason }, req);
-  await notifyDeciders(`${name(request.employee)} asked to correct attendance for ${input.date}`, req.user.id);
+  if (toManager) await notifyApprover(first.approverEmployeeId, `${name(request.employee)} asked to correct attendance for ${input.date}`)
+  else await notifyDeciders(`${name(request.employee)} asked to correct attendance for ${input.date}`, req.user.id);
   return present(request);
 };
 
@@ -97,9 +106,10 @@ export const cancelRequest = async (id, req) => {
   return present(updated);
 };
 
-export const listRequests = async ({ status = 'PENDING', departmentId, search, page = 1, limit = 50 }) => {
+export const listRequests = async ({ status = 'PENDING', stage, departmentId, search, page = 1, limit = 50 }) => {
   const where = {
     ...(status && status !== 'ALL' && { status }),
+    ...(stage && { stage }),
     ...((departmentId || search) && {
       employee: {
         ...(departmentId && { departmentId }),
@@ -110,7 +120,7 @@ export const listRequests = async ({ status = 'PENDING', departmentId, search, p
   const [rows, total, pending] = await Promise.all([
     prisma.attendanceRequest.findMany({ where, include, orderBy: [{ status: 'asc' }, { date: 'desc' }], skip: (page - 1) * limit, take: limit }),
     prisma.attendanceRequest.count({ where }),
-    prisma.attendanceRequest.count({ where: { status: 'PENDING' } }),
+    prisma.attendanceRequest.count({ where: { status: 'PENDING', stage: { not: 'MANAGER' } } }), // what HR has to decide
   ]);
   // Attach what the attendance currently says, so HR can compare before deciding
   const current = await prisma.attendance.findMany({
@@ -136,6 +146,11 @@ export const decideRequest = async (id, body, req) => {
   if (!r) throw new NotFoundError('Request not found');
   if (r.status !== 'PENDING') throw new ValidationError(`This request is already ${r.status.toLowerCase()}`, null, 'NOT_PENDING');
   assertNotOwnRecord(req, r.employeeId, 'decide an attendance request on');
+  // The assigned manager decides; HR/Admin (attendance.manage) may decide any request
+  const isApprover = !!req.user.employee?.id && r.approverEmployeeId === req.user.employee.id;
+  if (!isApprover && !can(req.user.role, 'attendance.manage')) {
+    throw new AuthorizationError('This request is not waiting for you', null, 'NOT_YOUR_REQUEST');
+  }
   await assertNotAdminRecord(req, r.employeeId);
   if (input.action === 'REJECT' && (!input.comment || input.comment.length < 3)) {
     throw new ValidationError('Please give a reason for rejecting', null, 'COMMENT_REQUIRED');
@@ -163,4 +178,28 @@ export const decideRequest = async (id, body, req) => {
   return present(updated);
 };
 
-export const pendingCount = () => prisma.attendanceRequest.count({ where: { status: 'PENDING' } });
+export const pendingCount = () => prisma.attendanceRequest.count({ where: { status: 'PENDING', stage: { not: 'MANAGER' } } });
+
+const notifyApprover = async (approverEmployeeId, message) => {
+  try {
+    const m = await prisma.employee.findUnique({ where: { id: approverEmployeeId }, select: { userId: true } });
+    if (m?.userId) await prisma.notification.create({ data: { userId: m.userId, message, type: 'ATTENDANCE', link: '/team/attendance?tab=requests' } });
+  } catch (err) { logger.warn('Could not notify manager', { error: err.message }); }
+};
+
+// The manager's queue: requests waiting for them (and their past decisions)
+export const teamRequests = async (req, { status = 'PENDING' } = {}) => {
+  const me = req.user.employee?.id;
+  if (!me) return { requests: [], pending: 0 };
+  const where = { approverEmployeeId: me, ...(status !== 'ALL' && { status }) };
+  const [rows, pending] = await Promise.all([
+    prisma.attendanceRequest.findMany({ where, include, orderBy: [{ date: 'desc' }], take: 100 }),
+    prisma.attendanceRequest.count({ where: { approverEmployeeId: me, status: 'PENDING' } }),
+  ]);
+  const current = rows.length ? await prisma.attendance.findMany({
+    where: { OR: rows.map((r) => ({ employeeId: r.employeeId, date: r.date })) },
+    select: { employeeId: true, date: true, status: true, checkIn: true, checkOut: true, notes: true },
+  }) : [];
+  const byKey = new Map(current.map((c) => [`${c.employeeId}|${ymd(c.date)}`, c]));
+  return { requests: rows.map((r) => present(r, byKey.get(`${r.employeeId}|${ymd(r.date)}`) || null)), pending };
+};

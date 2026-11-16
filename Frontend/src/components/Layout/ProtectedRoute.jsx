@@ -28,7 +28,7 @@ const ProtectedRoute = ({ children, requiredRoles = [], permission = null }) => 
   }
 
   const role = (user.role || '').toLowerCase()
-  const home = role === 'employee' ? '/user/dashboard' : role === 'manager' ? '/team/leave' : '/dashboard'
+  const home = role === 'employee' ? '/user/dashboard' : role === 'manager' ? '/team' : '/dashboard'
   const needed = permission ? (Array.isArray(permission) ? permission : [permission]) : []
   const allowedByPermission = needed.length === 0 || needed.some((p) => can(p))
   const allowedByRole = requiredRoles.length === 0 || hasPermission(requiredRoles)

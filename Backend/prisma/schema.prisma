@@ -126,6 +126,9 @@ model Employee {
   checklistItems           ChecklistItem[]
   managerHistory           ManagerChange[]      @relation("ManagerHistory")
   attendanceRequests       AttendanceRequest[]
+  attendanceApprovals      AttendanceRequest[]  @relation("AttendanceRequestApprover")
+  delegationsGiven         ManagerDelegation[]  @relation("DelegationManager")
+  delegationsReceived      ManagerDelegation[]  @relation("DelegationDelegate")
   salaryRevisions          SalaryRevision[]
   hiredFromApplication     JobApplication?      @relation("HiredFromApplication")
   leaveApprovals           LeaveRequest[]       @relation("LeaveFirstApprover")
@@ -268,6 +271,10 @@ model LeaveRequest {
   managerComment     String?
   managerDecidedAt   DateTime?
   managerDecidedByUserId String?
+  // Manager portal: cancelling approved leave is a request the manager reviews; escalation after waiting too long
+  cancelRequestedAt  DateTime?
+  cancelRequestReason String?
+  escalatedAt        DateTime?
   attachments        Json        @default("[]")
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
@@ -883,12 +890,18 @@ model AttendanceRequest {
   decidedById     String?
   decidedAt       DateTime?
   decisionComment String?
+  // Manager portal: who decides. MANAGER = the employee's manager (final), HR = HR/Admin
+  stage              String?   @default("HR")
+  approverEmployeeId String?
+  escalatedAt        DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   employee        Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   decidedBy       User?     @relation("AttendanceRequestDecidedBy", fields: [decidedById], references: [id])
+  approver        Employee? @relation("AttendanceRequestApprover", fields: [approverEmployeeId], references: [id], onDelete: SetNull)
 
   @@index([status])
+  @@index([approverEmployeeId, status])
   @@index([employeeId, date])
   @@map("attendance_requests")
 }
@@ -914,4 +927,24 @@ model SalaryRevision {
   @@index([employeeId, createdAt])
   @@index([status])
   @@map("salary_revisions")
+}
+
+// A manager's stand-in while they are away (Manager portal rule 2). While active, new requests
+// from the manager's team go to the delegate, who also sees that team.
+model ManagerDelegation {
+  id          String    @id @default(uuid())
+  managerId   String
+  delegateId  String
+  startDate   DateTime
+  endDate     DateTime
+  reason      String?
+  createdById String?
+  cancelledAt DateTime?
+  createdAt   DateTime  @default(now())
+  manager     Employee  @relation("DelegationManager", fields: [managerId], references: [id], onDelete: Cascade)
+  delegate    Employee  @relation("DelegationDelegate", fields: [delegateId], references: [id], onDelete: Cascade)
+
+  @@index([managerId, startDate, endDate])
+  @@index([delegateId, startDate, endDate])
+  @@map("manager_delegations")
 }

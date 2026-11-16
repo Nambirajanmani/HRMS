@@ -32,10 +32,12 @@ router.get('/', ...manage, wrap(async (req, res) => {
   if (!['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED', 'ALL'].includes(status)) throw new ValidationError('Invalid status', null, 'INVALID_FILTER');
   const departmentId = /^[0-9a-f-]{36}$/i.test(req.query.departmentId || '') ? req.query.departmentId : undefined;
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-  res.json({ status: 'success', data: await listRequests({ status, departmentId, search: req.query.search?.trim() || undefined, page }) });
+  const stage = ['MANAGER', 'HR'].includes(req.query.stage) ? req.query.stage : undefined;
+  res.json({ status: 'success', data: await listRequests({ status, stage, departmentId, search: req.query.search?.trim() || undefined, page }) });
 }));
 
-router.post('/:id/decision', ...manage, wrap(async (req, res) => {
+// The assigned manager (team.attendance.approve) or HR/Admin; the service checks which request is whose
+router.post('/:id/decision', authenticate, requirePermission('attendance.manage', 'team.attendance.approve'), wrap(async (req, res) => {
   const request = await decideRequest(req.params.id, req.body, req);
   res.json({ status: 'success', message: `Request ${request.status.toLowerCase()}`, data: { request } });
 }));

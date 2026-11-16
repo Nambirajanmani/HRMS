@@ -77,6 +77,22 @@ For whoever installs and looks after the HRMS server. Follow the steps in order 
 - [ ] From another office PC, open the Admin address and sign in.
 - [ ] Next morning, check that a new folder appeared in `BACKUP_DIR`.
 
+## 8. Manager access
+
+Do this after the system is live and backed up, one team at a time if you prefer.
+
+- [ ] **Back up first:** `npm run backup`.
+- [ ] **Check the reporting lines:** `npm run check:managers`. It lists every manager and their team, and flags:
+  - people with no manager;
+  - teams whose manager has left;
+  - managers without a login or still on the Employee role;
+  - loops.
+  Fix every FAIL. HR then confirms each team on the list is correct.
+- [ ] **Manager accounts:** give each team lead the **Manager** role under **Users & Roles**. If they have no login yet, approve one first. Run `npm run check:managers` again: no WARN should remain about manager roles.
+- [ ] **Settings › Approvals:** confirm the reminder (2 days), escalation (5 days), "too many away" threshold and minimum notice.
+- [ ] **Training:** 15 to 30 minutes per manager or group, using the training notes at the end of `docs/MANAGER-GUIDE.md`, and give them page 1 of that guide.
+- [ ] **Phone test:** at least one manager approves a request from their phone during training.
+
 ## Day-to-day operations
 
 | Task | How |
@@ -99,3 +115,4 @@ Never run `npm run prisma:seed` or `npm test` with `DATABASE_URL` edited by hand
 - Run payroll for the first month in parallel with the old method, and compare every payslip before approving.
 - Check the nightly backup folder daily, and copy it off the machine weekly.
 - Collect user questions; most will be answered by the user guides.
+- **Managers (first one to two weeks):** check daily that no request is stuck. HR's leave page **With managers** view and the escalation notifications show anything waiting. Ask one manager for feedback after a few days.

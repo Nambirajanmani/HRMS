@@ -21,6 +21,7 @@ export const RESOURCE_LABELS = {
   candidates: 'candidate',
   interviews: 'interview',
   attendance_requests: 'attendance correction request',
+  delegations: 'delegation',
   reports: 'report',
   audit_logs: 'audit log',
 };

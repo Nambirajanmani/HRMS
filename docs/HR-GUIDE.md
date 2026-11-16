@@ -82,7 +82,7 @@ Probations ending within 14 days appear on the dashboard and in your notificatio
 
 - **Daily and monthly views** show the status of every person and every day.
 - **Correct a day:** give a reason; every fix is logged. You can't correct your own days.
-- **Correction requests tab:** requests from employees. Approve, or reject with a reason they will see.
+- **Correction requests tab:** an employee's request goes to their **manager**, whose decision is final. Requests from people with no manager, and Managers' own requests, come to you. Set the **Decided by** filter to **Their manager** to see the ones still with a manager; you can decide those too if needed. Reject with a reason the employee will see.
 - **Payroll lock:** once a month's payroll is approved, attendance in that month is locked.
 
 ## Leave
@@ -90,6 +90,9 @@ Probations ending within 14 days appear on the dashboard and in your notificatio
 - **The approval path:** an employee's request goes to their **manager first**, then to you.
   - You can't approve until the manager has.
   - Requests from people with no manager, and Managers' own leave, come straight to you.
+  - **Manager away:** a manager can name another manager to cover. Without one, requests come to you while the manager is on approved leave.
+  - **Changing a manager** moves their waiting requests to the new manager.
+  - **Settings › Approvals:** reminder after 2 days, escalation to you after 5, the "too many away" warning, and an optional minimum notice for planned leave (never applied to sick or emergency leave).
 - **Leave page views:** **Waiting for HR**, **With managers**, Approved, Rejected, Cancelled.
 - **Leave types** and **Holidays** tabs: entitlement per year, carry-forward, and the holiday list.
 - **Balances tab:** **Allocate** the year's balances, or **Adjust** a balance with a reason.

@@ -33,6 +33,7 @@ import {
 import { exportEmployeesCsv, importEmployees } from '../services/employeeImportExportService.js';
 import { guardEmployee, redactSalary, canSeeSalaryOf, assertNotOwnRecord, isAdmin } from '../utils/guards.js';
 import prisma from '../config/prisma.js';
+import { myPersonalDetails, updateMyPersonalDetails } from '../services/selfService.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 
 const router = express.Router();
@@ -115,6 +116,14 @@ router.post('/import', authenticate, requirePermission('employees.import'), wrap
 }));
 
 // ---- single employee ----
+
+// Self-service: my own limited personal details (before '/:id' so "me" is not read as an id)
+router.get('/me/personal', authenticate, requirePermission('profile.update.own'), wrap(async (req, res) => {
+  res.json({ status: 'success', data: { details: await myPersonalDetails(req) } });
+}));
+router.patch('/me/personal', authenticate, requirePermission('profile.update.own'), wrap(async (req, res) => {
+  res.json({ status: 'success', message: 'Your details were updated', data: { details: await updateMyPersonalDetails(req.body, req) } });
+}));
 
 router.get('/:id', ...viewOne, wrap(async (req, res) => {
   const target = await prisma.employee.findUnique({ where: { id: req.params.id }, select: { user: { select: { role: true } } } });

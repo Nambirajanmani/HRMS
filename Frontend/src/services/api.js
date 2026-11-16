@@ -181,6 +181,8 @@ export const authAPI = {
 
 // Employee API
 export const employeeAPI = {
+  myDetails: () => get('/employees/me/personal'),
+  updateMyDetails: (data) => patch('/employees/me/personal', data),
   getAll: (params) => get('/employees', { params }),
   getById: (id) => get(`/employees/${id}`),
   create: (data) => post('/employees', data),
@@ -290,6 +292,7 @@ export const leaveAPI = {
   // Admin: decisions, calendar
   decide: (id, data) => post(`/leave/${id}/decision`, data),
   getTeam: (params) => get('/leave/team', { params }),
+  cancelDecision: (id, data) => post(`/leave/${id}/cancel-decision`, data),
   cancel: (id, reason) => post(`/leave/${id}/cancel`, { reason }),
   getCalendar: (params) => get('/leave/calendar', { params }),
   // Leave balances
@@ -470,6 +473,26 @@ export const recruitmentAPI = {
   scheduleInterview: (id, data) => post(`/recruitment/candidates/${id}/interviews`, data),
   recordInterview: (id, data) => patch(`/recruitment/interviews/${id}`, data),
   hire: (id, data) => post(`/recruitment/candidates/${id}/hire`, data)
+};
+
+// Manager portal: always limited to the caller's own team
+export const teamAPI = {
+  members: (params) => get('/team/members', { params }),
+  member: (id) => get(`/team/members/${id}`),
+  reportingLine: () => get('/team/reporting-line'),
+  attendanceDaily: (params) => get('/team/attendance/daily', { params }),
+  attendanceMonthly: (params) => get('/team/attendance/monthly', { params }),
+  attendanceMember: (id, params) => get(`/team/attendance/members/${id}`, { params }),
+  attendanceExport: (params) => api.get('/team/attendance/export', { params, responseType: 'blob' }),
+  attendanceRequests: (params) => get('/team/attendance-requests', { params }),
+  calendar: (params) => get('/team/calendar', { params }),
+  dashboard: () => get('/team/dashboard'),
+  report: (type, params) => get(`/team/reports/${type}`, { params }),
+  reportExport: (type, params) => api.get(`/team/reports/${type}`, { params: { ...params, format: 'csv' }, responseType: 'blob' }),
+  delegations: () => get('/team/delegations'),
+  delegateCandidates: () => get('/team/delegations/candidates'),
+  createDelegation: (data) => post('/team/delegations', data),
+  cancelDelegation: (id) => del(`/team/delegations/${id}`)
 };
 
 export const dashboardAPI = {

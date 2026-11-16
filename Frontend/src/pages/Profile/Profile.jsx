@@ -8,6 +8,7 @@ import {
   ShieldCheckIcon 
 } from '@heroicons/react/24/outline'
 import { userAPI } from '../../services/api'
+import MyDetailsCard from './MyDetailsCard'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import Modal from '../../components/UI/Modal'
 import { useAuth } from '../../contexts/AuthContext'
@@ -178,6 +179,8 @@ const Profile = () => {
             </div>
           </div>
         )}
+
+        {profile?.employee && <MyDetailsCard />}
 
         {/* Employment Information */}
         {profile?.employee && (

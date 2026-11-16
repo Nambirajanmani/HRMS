@@ -5,6 +5,7 @@ import prisma from '../config/prisma.js';
 import { authenticate } from '../middleware/auth.js';
 import { can } from '../config/permissions.js';
 import { like } from '../utils/dbText.js';
+import { myTeamIds } from '../utils/team.js';
 
 const router = express.Router();
 
@@ -20,9 +21,10 @@ router.get('/', authenticate, async (req, res, next) => {
     if (q.length < 2) return res.json({ status: 'success', data: { query: q, employees: [], departments: [], users: [] } });
 
     const [employees, departments, users] = await Promise.all([
-      can(role, 'employees.view')
+      can(role, 'employees.view') || can(role, 'team.view')
         ? prisma.employee.findMany({
-          where: allTerms(q, ['firstName', 'lastName', 'employeeId', 'email', 'phone']),
+          // Managers only find their own team
+          where: { ...allTerms(q, ['firstName', 'lastName', 'employeeId', 'email', 'phone']), ...(!can(role, 'employees.view') && { id: { in: await myTeamIds(req) } }) },
           select: { id: true, employeeId: true, firstName: true, lastName: true, employmentStatus: true, department: { select: { name: true } }, position: { select: { title: true } } },
           orderBy: [{ firstName: 'asc' }], take: 6,
         })

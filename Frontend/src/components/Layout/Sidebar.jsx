@@ -46,9 +46,20 @@ const adminNavigation = [
 
 // Self-service for HR / Managers / Admins who are also employees
 const selfNavigation = [
-  { name: 'My Attendance', href: '/user/time', icon: ClockIcon },
-  { name: 'My Leave', href: '/user/leave', icon: CalendarDaysIcon },
-  { name: 'My Payslips', href: '/user/payslips', icon: CurrencyDollarIcon },
+  { name: 'My Attendance', href: '/user/time', icon: ClockIcon, section: 'My Work' },
+  { name: 'My Leave', href: '/user/leave', icon: CalendarDaysIcon, section: 'My Work' },
+  { name: 'My Payslips', href: '/user/payslips', icon: CurrencyDollarIcon, section: 'My Work' },
+  { name: 'My Profile', href: '/profile', icon: UserIcon, section: 'My Work' },
+]
+
+// Manager portal: team views (always limited to the manager's own team on the server)
+const managerNavigation = [
+  { name: 'Team Dashboard', href: '/team', icon: HomeIcon, section: 'My Team' },
+  { name: 'My Team', href: '/team/members', icon: UsersIcon, section: 'My Team' },
+  { name: 'Team Attendance', href: '/team/attendance', icon: ClockIcon, section: 'My Team' },
+  { name: 'Leave Approvals', href: '/team/leave', icon: CalendarDaysIcon, section: 'My Team' },
+  { name: 'Team Calendar', href: '/team/calendar', icon: CalendarDaysIcon, section: 'My Team' },
+  { name: 'Team Reports', href: '/team/reports', icon: DocumentChartBarIcon, section: 'My Team', permission: 'team.reports' },
 ]
 
 // Employee-only navigation
@@ -72,6 +83,7 @@ const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
     if (userRole === 'EMPLOYEE') {
       return employeeNavigation
     }
+    if (userRole === 'MANAGER') return [...managerNavigation, ...(user?.employee ? selfNavigation : [])]
     const items = adminNavigation.filter((item) => !item.permission || can(item.permission))
     return user?.employee ? [...items, ...selfNavigation] : items
   }
@@ -116,8 +128,11 @@ const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
         <ul role="list" className="flex flex-1 flex-col gap-y-2">
           <li>
             <ul role="list" className="space-y-1">
-              {currentNavigation.map((item) => (
+              {currentNavigation.map((item, i) => (
                 <li key={item.name}>
+                  {item.section && item.section !== currentNavigation[i - 1]?.section && !collapsed && (
+                    <div className="px-2 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">{item.section}</div>
+                  )}
                   <Link
                     to={item.href}
                     className={cn(

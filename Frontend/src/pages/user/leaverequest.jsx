@@ -16,11 +16,13 @@ import { useAuth } from '../../contexts/AuthContext';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
 import Alert from '../../components/UI/Alert';
 import { cn } from '../../utils/cn';
+import Modal from '../../components/UI/Modal';
 import toast from 'react-hot-toast';
 
 const EmployeeLeaveRequest = () => {
   const queryClient = useQueryClient();
   const [selectedLeaveType, setSelectedLeaveType] = useState('');
+  const [cancelling, setCancelling] = useState(null);
   const { user } = useAuth();
 
   const { register, handleSubmit, watch, formState: { errors }, reset } = useForm({
@@ -76,6 +78,21 @@ const EmployeeLeaveRequest = () => {
       staleTime: 10 * 60 * 1000, // Cache for 10 minutes
     }
   );
+
+  // Cancel: pending leave is withdrawn at once; approved leave asks the manager first
+  const cancelMutation = useMutation(
+    ({ id, reason }) => leaveAPI.cancel(id, reason),
+    {
+      onSuccess: (res) => {
+        toast.success(res?.message || 'Leave cancelled');
+        setCancelling(null);
+        queryClient.invalidateQueries('leave-history');
+        queryClient.invalidateQueries('leave-balance');
+      },
+      onError: (error) => toast.error(error?.message || 'Could not cancel')
+    }
+  );
+  const todayStr = new Date().toLocaleDateString('en-CA');
 
   // Submit leave request mutation
   const submitLeaveMutation = useMutation(
@@ -221,6 +238,14 @@ const EmployeeLeaveRequest = () => {
                       <div className="text-xs text-gray-600 mt-1">
                         {request.numberOfDays} day(s)
                       </div>
+                      {request.cancelRequestedAt && request.status === 'APPROVED' && (
+                        <div className="text-xs text-amber-700 mt-1">Cancellation requested, waiting for your manager</div>
+                      )}
+                      {['PENDING', 'APPROVED'].includes(request.status) && !request.cancelRequestedAt && String(request.endDate).slice(0, 10) >= todayStr && (
+                        <button type="button" onClick={() => setCancelling(request)} className="mt-2 text-xs text-gray-600 underline hover:text-gray-900">
+                          {request.status === 'APPROVED' ? 'Ask to cancel' : 'Withdraw'}
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -430,6 +455,27 @@ const EmployeeLeaveRequest = () => {
             </div>
           </div>
         </div>
+      <Modal open={!!cancelling} onClose={() => setCancelling(null)} title={cancelling?.status === 'APPROVED' ? 'Ask to cancel approved leave' : 'Withdraw request'} size="sm">
+        {cancelling && (
+          <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); cancelMutation.mutate({ id: cancelling.id, reason: new FormData(e.target).get('reason') }); }}>
+            <p className="text-sm text-gray-700">
+              {cancelling.policyName} · {new Date(cancelling.startDate).toLocaleDateString()} – {new Date(cancelling.endDate).toLocaleDateString()}.
+              {cancelling.status === 'APPROVED' ? ' Your manager reviews the cancellation; the leave stays approved until they agree, then the days return to your balance.' : ' The request is withdrawn straight away.'}
+            </p>
+            <label className="block text-sm font-medium text-gray-700">
+              Reason {cancelling.status === 'APPROVED' ? <span className="text-red-600">*</span> : <span className="text-gray-400">(optional)</span>}
+              <textarea name="reason" rows={2} maxLength={300} required={cancelling.status === 'APPROVED'} minLength={cancelling.status === 'APPROVED' ? 3 : undefined}
+                className="mt-1 w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setCancelling(null)} className="px-4 py-2 text-sm rounded-md border border-gray-300 text-gray-700 hover:bg-gray-50">Keep</button>
+              <button type="submit" disabled={cancelMutation.isLoading} className="px-4 py-2 text-sm rounded-md bg-red-600 text-white hover:bg-red-700 disabled:opacity-50">
+                {cancelMutation.isLoading ? 'Sending…' : cancelling.status === 'APPROVED' ? 'Ask to cancel' : 'Withdraw'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
       </div>
    
   );

@@ -6,6 +6,8 @@
 import prisma from '../config/prisma.js';
 import logger from '../utils/logger.js';
 import { loadRules, todayLocal, WORKING } from './attendanceEngine.js';
+import { getSettings } from './settingsStore.js';
+import { runApprovalReminders } from './delegationService.js';
 
 const ymd = (d) => new Date(d).toISOString().slice(0, 10);
 const dayKey = (s) => new Date(`${s}T00:00:00.000Z`);
@@ -33,7 +35,7 @@ export const runLifecycleAlerts = async () => {
   const [probation, documents] = await Promise.all([
     prisma.employee.findMany({
       where: { employmentStatus: 'PROBATION', probationEndDate: { lte: dayKey(addDays(t, 14)) } },
-      select: { id: true, firstName: true, lastName: true, probationEndDate: true },
+      select: { id: true, firstName: true, lastName: true, probationEndDate: true, manager: { select: { employmentStatus: true, user: { select: { id: true, isActive: true } } } } },
     }),
     prisma.document.findMany({
       where: { expiresAt: { lte: dayKey(addDays(t, 30)) }, employee: { employmentStatus: { in: WORKING } } },
@@ -43,6 +45,16 @@ export const runLifecycleAlerts = async () => {
   let sent = 0;
   for (const e of probation) {
     const end = ymd(e.probationEndDate);
+    // Manager portal: the employee's manager hears too (their own alert key, separate from HR's)
+    const mu = e.manager?.user;
+    if (mu?.isActive && WORKING.includes(e.manager.employmentStatus)) {
+      const mkey = `probation-manager:${e.id}:${end}:${mu.id}`;
+      if (!(await alreadySent(mkey))) {
+        await prisma.notification.create({ data: { userId: mu.id, type: 'TEAM', link: '/team/members', meta: { alertKey: mkey, employeeId: e.id },
+          message: `${e.firstName} ${e.lastName}'s probation ${end < t ? 'ended' : 'ends'} on ${fmt(e.probationEndDate)}. Share your feedback with HR before it is confirmed or extended.` } }).catch((err) => logger.warn('Could not notify manager', { error: err.message }));
+        sent += 1;
+      }
+    }
     const key = `probation:${e.id}:${end}`;
     if (await alreadySent(key)) continue;
     await notifyHr(`${e.firstName} ${e.lastName}'s probation ${end < t ? 'ended' : 'ends'} on ${fmt(e.probationEndDate)}: confirm or extend it`, `/employees/${e.id}`, { alertKey: key });
@@ -56,7 +68,8 @@ export const runLifecycleAlerts = async () => {
     sent += 1;
   }
   if (sent) logger.info('HR alerts sent', { sent });
-  return { sent, probation: probation.length, documents: documents.length };
+  const approvals = await runApprovalReminders(await getSettings(['approvals.reminderDays', 'approvals.escalateDays']).then((v) => ({ reminderDays: v['approvals.reminderDays'], escalateDays: v['approvals.escalateDays'] })));
+  return { sent, probation: probation.length, documents: documents.length, ...approvals };
 };
 
 let timer = null;

@@ -149,16 +149,8 @@ const authorizeEmployee = async (req, res, next) => {
       return next();
     }
 
-    if (userRole === 'MANAGER' && req.user.employee) {
-      const subordinates = await prisma.employee.findMany({
-        where: { managerId: req.user.employee.id },
-        select: { id: true },
-      });
-      const subordinateIds = subordinates.map((sub) => sub.id);
-      if (subordinateIds.includes(employeeId)) {
-        return next();
-      }
-    }
+    // Managers do NOT get the full employee record of their team: they use /api/team/members/:id,
+    // which returns a limited profile (no salary, bank details, documents or address).
 
     if (req.user.employee && req.user.employee.id === employeeId) {
       return next();
