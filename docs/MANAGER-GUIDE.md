@@ -4,7 +4,7 @@ For team leads with the **Manager** role. You see **only the people who report t
 
 ## Signing in
 
-1. **Address:** use **`/admin/login`**, not the employee page.
+1. **Address:** use **`/manager/login`**, not the employee page. Your login works only after an Admin approves it.
 2. **Where you land:** the **Team Dashboard**.
 3. **Your menu:** **My Team** holds your team's pages. **My Work** holds your own attendance, leave, payslips and profile.
 
@@ -79,7 +79,7 @@ Run the session on the live system with one real manager's team. Before the sess
 
 | Minutes | Show | Let the manager try |
 |---|---|---|
-| 0–5 | Sign in at `/admin/login`. Go through the Team Dashboard tiles and the **My Team** / **My Work** menu sections. | Sign in on their own phone. |
+| 0–5 | Sign in at `/manager/login`. Go through the Team Dashboard tiles and the **My Team** / **My Work** menu sections. | Sign in on their own phone. |
 | 5–12 | **Leave Approvals:** the balance and "also away" lines, Approve, Reject with a reason, the **Decided** tab. Explain that HR gives the final approval. | Approve the test leave from the phone. |
 | 12–17 | **Team Attendance › Correction requests.** Their decision is final, and a rejection needs a comment. | Reject the test correction with a comment. |
 | 17–22 | **Cover while you are away**, the Team Calendar, and one report with **Export CSV**. | Set a delegate for next week, then cancel it. |

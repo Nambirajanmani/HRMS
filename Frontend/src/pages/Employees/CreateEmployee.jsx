@@ -11,11 +11,28 @@ import { EMPLOYMENT_TYPES, EMPLOYMENT_STATUS, GENDER_OPTIONS, MARITAL_STATUS } f
 import { cn } from '../../utils/cn';
 import { format } from 'date-fns';
 import toast from 'react-hot-toast';
+import { useAuth } from '../../contexts/AuthContext';
+import CredentialsDialog from '../../components/UI/CredentialsDialog';
+import { loginPathForRole } from '../../utils/portals';
+
+// Which portal each role signs in to, shown next to the role choice
+const LOGIN_ROLE_OPTIONS = [
+  { value: 'EMPLOYEE', label: 'Employee', hint: 'Own attendance, leave and payslips' },
+  { value: 'MANAGER', label: 'Manager', hint: 'Their team: approvals, attendance, reports' },
+  { value: 'HR', label: 'HR', hint: 'Employees, leave, payroll, recruitment' },
+  { value: 'ADMIN', label: 'Admin', hint: 'Full access, including settings and users' },
+];
 
 const CreateEmployee = () => {
   const navigate = useNavigate();
+  const { can } = useAuth();
+  const canAssignRole = can('users.assignRole');
+  const canIssueLogin = can('users.approveLogin');
   const [currentStep, setCurrentStep] = useState(1);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loginRole, setLoginRole] = useState('EMPLOYEE');
+  const [createLogin, setCreateLogin] = useState(true);
+  const [created, setCreated] = useState(null); // { employeeId, credentials } after saving with a login
 
   const {
     control,
@@ -80,8 +97,24 @@ const CreateEmployee = () => {
     (data) => employeeAPI.create(data),
     {
       onSuccess: (res) => {
-        toast.success(res?.message || 'Employee created');
         reset(); // Reset form after successful submission
+        if (res?.data?.loginError) toast.error(res.message, { duration: 8000 });
+        else toast.success(res?.message || 'Employee created');
+        if (res?.data?.credentials) {
+          // Show the username and temporary password once, then go to the profile
+          const role = (res.data.role || 'EMPLOYEE').toLowerCase();
+          setCreated({
+            employeeId: res.data.employee.id,
+            credentials: {
+              ...res.data.credentials,
+              emailSent: res.data.emailSent,
+              loginUrl: `${window.location.origin}${loginPathForRole(role)}`,
+              roleLabel: LOGIN_ROLE_OPTIONS.find((o) => o.value === res.data.role)?.label || 'Employee',
+            },
+          });
+          setIsSubmitting(false);
+          return;
+        }
         navigate(`/employees/${res.data.employee.id}`);
       },
       onError: (error, submitted) => {
@@ -218,6 +251,8 @@ Save anyway?`)) {
         hireDate: data.hireDate, // Keep as string, backend will parse
         employmentType: data.employmentType,
         employmentStatus: data.employmentStatus,
+        role: canAssignRole ? loginRole : 'EMPLOYEE',
+        createLogin: canIssueLogin && createLogin,
       };
 
       // Add optional fields only if they have meaningful values
@@ -310,7 +345,7 @@ Save anyway?`)) {
       console.error('Submit error:', error);
       // Error handling is done in mutation
     }
-  }, [createEmployeeMutation]);
+  }, [createEmployeeMutation, canAssignRole, canIssueLogin, loginRole, createLogin]);
 
   // Render step indicator
   const renderStepIndicator = () => (
@@ -448,6 +483,58 @@ Save anyway?`)) {
                 }
               }}
             />
+
+            {canIssueLogin && (
+              <fieldset className="rounded-md border border-gray-200 p-4 space-y-4">
+                <legend className="px-1 text-sm font-medium text-gray-900">Login access</legend>
+                {canAssignRole ? (
+                  <div>
+                    <p className="text-sm text-gray-600 mb-3">Choose what this person can do. Their email address is their username.</p>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      {LOGIN_ROLE_OPTIONS.map((opt) => (
+                        <label
+                          key={opt.value}
+                          className={cn(
+                            'flex cursor-pointer flex-col rounded-md border p-3 text-sm',
+                            loginRole === opt.value ? 'border-indigo-600 bg-indigo-50 ring-1 ring-indigo-600' : 'border-gray-300 hover:bg-gray-50'
+                          )}
+                        >
+                          <span className="flex items-center gap-2 font-medium text-gray-900">
+                            <input
+                              type="radio"
+                              name="loginRole"
+                              value={opt.value}
+                              checked={loginRole === opt.value}
+                              onChange={() => setLoginRole(opt.value)}
+                              className="text-indigo-600 focus:ring-indigo-500"
+                            />
+                            {opt.label}
+                          </span>
+                          <span className="mt-1 text-xs text-gray-500">{opt.hint}</span>
+                          <span className="mt-1 text-xs text-gray-400">Signs in at {loginPathForRole(opt.value.toLowerCase())}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-sm text-gray-600">
+                    This person gets an <strong>Employee</strong> login. Only an Admin can give a Manager, HR or Admin role.
+                  </p>
+                )}
+                <label className="flex items-start gap-2 text-sm text-gray-700">
+                  <input
+                    type="checkbox"
+                    checked={createLogin}
+                    onChange={(e) => setCreateLogin(e.target.checked)}
+                    className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>
+                    <span className="font-medium">Create login now</span>: generate a username and temporary password when you save.
+                    They choose their own password at first sign-in. Untick to approve the login later from their profile.
+                  </span>
+                </label>
+              </fieldset>
+            )}
 
 
           </div>
@@ -784,6 +871,16 @@ Save anyway?`)) {
           {renderNavigationButtons()}
         </div>
       </form>
+
+      <CredentialsDialog
+        title="Employee created: login details"
+        credentials={created?.credentials || null}
+        onClose={() => {
+          const id = created?.employeeId;
+          setCreated(null);
+          if (id) navigate(`/employees/${id}`);
+        }}
+      />
 
       {/* Error Display */}
       {Object.keys(errors).length > 0 && (

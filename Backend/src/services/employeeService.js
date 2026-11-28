@@ -12,7 +12,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { z } from 'zod';
 import prisma from '../config/prisma.js';
-import { NotFoundError, ValidationError } from '../utils/errors.js';
+import { AuthorizationError, NotFoundError, ValidationError } from '../utils/errors.js';
 import { createAuditLog } from '../middleware/auditMiddleware.js';
 import { getSettings } from './settingsStore.js';
 import logger from '../utils/logger.js';
@@ -361,8 +361,11 @@ export const validateNewEmployee = async (data, { allowDuplicateName = false } =
   return input;
 };
 
+export const LOGIN_ROLES = ['EMPLOYEE', 'MANAGER', 'HR', 'ADMIN'];
+
 export const createEmployee = async (data, req, options = {}) => {
   const input = await validateNewEmployee(data, options);
+  const role = LOGIN_ROLES.includes(options.role) ? options.role : 'EMPLOYEE';
 
   // Everything that is slow or uses the global client happens before the transaction opens
   const idSettings = await getSettings(ID_SETTINGS);
@@ -379,12 +382,13 @@ export const createEmployee = async (data, req, options = {}) => {
     // Reuse a self-registered login with the same email; otherwise create a locked one
     const existingUser = await tx.user.findUnique({ where: { email: input.email } });
     const user = existingUser
-      ? await tx.user.update({ where: { id: existingUser.id }, data: { isActive: false } })
+      // A self-registered login keeps any higher role it already has; a plain Employee login takes the chosen role
+      ? await tx.user.update({ where: { id: existingUser.id }, data: { isActive: false, ...(existingUser.role === 'EMPLOYEE' ? { role } : {}) } })
       : await tx.user.create({
         data: {
           email: input.email,
           password: lockedPassword,
-          role: 'EMPLOYEE',
+          role,
           isActive: false,
         },
       });
@@ -747,9 +751,18 @@ const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&a
  * Activates the employee's login and issues a fresh temporary password.
  * Calling it again on an approved employee re-issues (resets) the password.
  */
+// HR approves Employee logins only; HR / Manager / Admin logins need an Admin
+const ROLE_NAME = { ADMIN: 'an Admin', HR: 'an HR', MANAGER: 'a Manager', EMPLOYEE: 'an Employee' };
+const assertMayActOnLogin = (user, req, what) => {
+  if (user && user.role !== 'EMPLOYEE' && String(req.user.role).toUpperCase() !== 'ADMIN') {
+    throw new AuthorizationError(`Only an Admin can ${what} ${ROLE_NAME[user.role] || 'this'} login.`, null, 'ADMIN_APPROVAL_REQUIRED');
+  }
+};
+
 export const approveEmployee = async (id, req) => {
   const employee = await prisma.employee.findUnique({ where: { id }, include: { user: true } });
   if (!employee) throw new NotFoundError('Employee not found');
+  assertMayActOnLogin(employee.user, req, 'approve');
   if (!WORKING_STATUSES.includes(employee.employmentStatus)) {
     throw new ValidationError('Only current employees can be given a login. Reactivate them first.', null, 'NOT_WORKING');
   }
@@ -780,12 +793,13 @@ export const approveEmployee = async (id, req) => {
   let emailSent = false;
   try {
     const { default: emailService } = await import('./emailService.js');
-    const loginUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/login`;
+    const portalPath = { ADMIN: '/admin/login', HR: '/hr/login', MANAGER: '/manager/login' }[user.role] || '/login';
+    const loginUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}${portalPath}`;
     const result = await emailService.sendEmail({
       to: employee.email,
       subject: 'Your HRMS account has been approved',
       html: `<p>Hi ${escapeHtml(employee.firstName)},</p>
-        <p>Your account has been approved. You can now log in to the employee portal.</p>
+        <p>Your account has been approved. You can now log in at the link below.</p>
         <ul><li><strong>Login:</strong> <a href="${loginUrl}">${loginUrl}</a></li>
         <li><strong>Email:</strong> ${escapeHtml(employee.email)}</li>
         <li><strong>Temporary password:</strong> ${escapeHtml(passwordPlain)}</li></ul>
@@ -807,6 +821,7 @@ export const revokeEmployeeAccess = async (id, req) => {
   const employee = await prisma.employee.findUnique({ where: { id } });
   if (!employee) throw new NotFoundError('Employee not found');
   if (!employee.userId) throw new ValidationError('Employee has no login account', null, 'NO_USER');
+  assertMayActOnLogin(await prisma.user.findUnique({ where: { id: employee.userId }, select: { role: true } }), req, 'revoke');
   await prisma.$transaction((tx) => disableLogin(tx, employee.userId));
   await createAuditLog(req.user.id, 'UPDATE', 'users', employee.userId, { isActive: true }, { isActive: false }, req);
 };

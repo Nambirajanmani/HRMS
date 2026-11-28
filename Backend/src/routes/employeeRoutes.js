@@ -5,7 +5,9 @@
 //   GET    /api/employees/export                 CSV of the filtered list
 //   POST   /api/employees/import                 { rows: [...], dryRun: true|false }
 //   GET    /api/employees/:id                    full profile (salary only with payroll.view)
-//   POST   /api/employees                        create (ID generated, login locked)
+//   POST   /api/employees                        create (ID generated). Optional { role, createLogin }:
+//                                               role EMPLOYEE|MANAGER|HR|ADMIN (non-Employee: Admin only);
+//                                               createLogin true also issues a temporary password
 //   PUT    /api/employees/:id                    edit
 //   POST   /api/employees/:id/deactivate         { reason }
 //   POST   /api/employees/:id/reactivate         { reason }
@@ -20,12 +22,12 @@
 //   POST   /api/employees/:id/revoke-access      disable login
 import express from 'express';
 import { authenticate, authorizeEmployee, requirePermission } from '../middleware/auth.js';
-import { ValidationError } from '../utils/errors.js';
+import { ValidationError, AuthorizationError } from '../utils/errors.js';
 import { can } from '../config/permissions.js';
 import {
   listEmployees, getEmployeeProfile, createEmployee, updateEmployee, deactivateEmployee,
   reactivateEmployee, exitEmployee, deleteEmployeePermanently, saveSalaryStructure, salaryHistory, decideSalaryRevision,
-  approveEmployee, revokeEmployeeAccess, salaryTotals,
+  approveEmployee, revokeEmployeeAccess, salaryTotals, LOGIN_ROLES, WORKING_STATUSES,
 } from '../services/employeeService.js';
 import {
   handleUpload, listDocuments, uploadDocument, getDocumentForDownload, deleteDocument,
@@ -139,12 +141,40 @@ router.get('/:id', ...viewOne, wrap(async (req, res) => {
 }));
 
 router.post('/', authenticate, requirePermission('employees.create'), wrap(async (req, res) => {
-  const { allowDuplicateName, employeeId, ...body } = req.body || {}; // employeeId is always generated
-  const employee = await createEmployee(body, req, { allowDuplicateName: allowDuplicateName === true });
+  const { allowDuplicateName, employeeId, role, createLogin, ...body } = req.body || {}; // employeeId is always generated
+  const loginRole = role ? String(role).toUpperCase() : 'EMPLOYEE';
+  if (!LOGIN_ROLES.includes(loginRole)) throw new ValidationError('Choose a valid role', null, 'INVALID_ROLE');
+  if (loginRole !== 'EMPLOYEE' && !can(req.user.role, 'users.assignRole')) {
+    throw new AuthorizationError('Only an Admin can give a Manager, HR or Admin role.', null, 'ADMIN_APPROVAL_REQUIRED');
+  }
+  const wantsLogin = createLogin === true;
+  if (wantsLogin) {
+    if (!can(req.user.role, 'users.approveLogin')) throw new AuthorizationError('You cannot issue logins.', null, 'FORBIDDEN');
+    if (body.employmentStatus && !WORKING_STATUSES.includes(body.employmentStatus)) {
+      throw new ValidationError('Only current employees can be given a login. Untick "Create login now" or change the status.', null, 'NOT_WORKING');
+    }
+  }
+
+  const employee = await createEmployee(body, req, { allowDuplicateName: allowDuplicateName === true, role: loginRole });
+
+  // The employee is saved either way; if issuing the login fails it can be approved later from their profile
+  let login = null;
+  let loginError = null;
+  if (wantsLogin) {
+    try {
+      login = await approveEmployee(employee.id, req);
+    } catch (err) {
+      loginError = err.message;
+    }
+  }
   res.status(201).json({
     status: 'success',
-    message: `Employee ${employee.employeeId} created. Approve their login to give portal access.`,
-    data: { employee },
+    message: login
+      ? `Employee ${employee.employeeId} created with a ${loginRole.toLowerCase()} login.`
+      : loginError
+        ? `Employee ${employee.employeeId} created, but the login was not issued: ${loginError}`
+        : `Employee ${employee.employeeId} created. Approve their login to give portal access.`,
+    data: { employee, role: loginRole, credentials: login?.credentials || null, emailSent: !!login?.emailSent, loginError },
   });
 }));
 

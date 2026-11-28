@@ -94,7 +94,13 @@ router.get('/:id', authenticate, wrap(async (req, res) => {
 
 router.post('/', authenticate, manage, wrap(async (req, res) => {
   const data = await createAccount(req.body, req);
-  res.status(201).json({ status: 'success', message: 'Account created. Share the temporary password with the user.', data });
+  res.status(201).json({
+    status: 'success',
+    message: data.pendingApproval
+      ? 'Account created and waiting for approval. Click Approve to issue the temporary password.'
+      : 'Account created. Share the temporary password with the user.',
+    data,
+  });
 }));
 
 router.patch('/:id/role', authenticate, requirePermission('users.assignRole'), wrap(async (req, res) => {

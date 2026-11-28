@@ -39,6 +39,7 @@ import Documents from './pages/Documents/Documents';
 import AuditLog from './pages/Audit/AuditLog';
 import Notifications from './pages/Notifications/Notifications';
 import LoadingSpinner from './components/UI/LoadingSpinner';
+import { ALL_LOGIN_PATHS, homeForRole } from './utils/portals';
 import UserDashboard from './pages/user/dashboard';
 import EmployeeLeaveRequest from './pages/user/leaverequest';
 import Time from './pages/user/time';
@@ -61,6 +62,8 @@ function App() {
         <Routes>
           <Route path="/" element={<LandingPage />} />
           <Route path="/login" element={<Login portal="employee" />} />
+          <Route path="/hr/login" element={<Login portal="hr" />} />
+          <Route path="/manager/login" element={<Login portal="manager" />} />
           <Route path="/admin/login" element={<Login portal="admin" />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
@@ -381,16 +384,8 @@ function App() {
             }
           />
           <Route path="/profile" element={<Profile />} />
-          {['/login', '/admin/login'].map((path) => (
-            <Route
-              key={path}
-              path={path}
-              element={
-                (user?.role || '').toLowerCase() === 'employee'
-                  ? <Navigate to="/user/dashboard" replace />
-                  : <Navigate to="/dashboard" replace />
-              }
-            />
+          {ALL_LOGIN_PATHS.map((path) => (
+            <Route key={path} path={path} element={<Navigate to={homeForRole(user?.role)} replace />} />
           ))}
           
           {/* Catch all route - redirect based on role */}

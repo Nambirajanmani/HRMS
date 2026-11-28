@@ -25,6 +25,9 @@ export const isManualLock = (d) => !!d && d.getUTCFullYear() >= 9999;
 
 const WORKING = ['ACTIVE', 'PROBATION', 'ON_LEAVE'];
 
+// Roles whose logins only an Admin may approve (created pending, never approved by HR)
+export const PENDING_ROLES = ['HR', 'MANAGER'];
+
 const parse = (schema, data) => {
   const r = schema.safeParse(data ?? {});
   if (!r.success) {
@@ -162,17 +165,24 @@ export const createAccount = async (body, req) => {
     throw new ValidationError('Employee logins are created from the Employees page', null, 'EMPLOYEE_NEEDS_RECORD');
   }
 
+  // HR and Manager logins start PENDING: they cannot sign in until an Admin approves them
+  // (Approve on Users & Roles issues the temporary password).
+  const needsApproval = PENDING_ROLES.includes(input.role);
   const password = tempPassword();
   const hashed = await hash(password); // outside the transaction: keep it short
   const user = await prisma.$transaction(async (tx) => {
     const created = await tx.user.create({
-      data: { email: input.email, role: input.role, password: hashed, isActive: true, mustChangePassword: true },
+      data: { email: input.email, role: input.role, password: hashed, isActive: !needsApproval, mustChangePassword: true },
     });
     if (employee) await tx.employee.update({ where: { id: employee.id }, data: { userId: created.id } });
     return created;
   });
-  await createAuditLog(req.user.id, 'CREATE', 'users', user.id, null, { email: user.email, role: user.role, employeeId: input.employeeId }, req);
-  return { user: present(await getOrThrow(user.id)), credentials: { email: user.email, password } };
+  await createAuditLog(req.user.id, 'CREATE', 'users', user.id, null, { email: user.email, role: user.role, employeeId: input.employeeId, pendingApproval: needsApproval }, req);
+  return {
+    user: present(await getOrThrow(user.id)),
+    credentials: needsApproval ? null : { email: user.email, password },
+    pendingApproval: needsApproval,
+  };
 };
 
 export const changeRole = async (id, body, req) => {

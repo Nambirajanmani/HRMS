@@ -81,7 +81,12 @@ const Users = () => {
   })
 
   const create = useMutation((payload) => userAPI.create(payload), {
-    onSuccess: (res) => { setCreateOpen(false); setCredentials(res.data.credentials); refresh() },
+    onSuccess: (res) => {
+      setCreateOpen(false)
+      if (res.data.credentials) setCredentials(res.data.credentials)
+      else toast.success(res.message || 'Account created. Click Approve to let it sign in.')
+      refresh()
+    },
     onError
   })
 

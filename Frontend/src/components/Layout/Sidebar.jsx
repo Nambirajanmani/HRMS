@@ -23,6 +23,7 @@ import {
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline'
 import { useAuth } from '../../contexts/AuthContext'
+import { loginPathForRole } from '../../utils/portals'
 import { cn } from '../../utils/cn'
 
 // Admin / HR navigation: each item shows only if the user has its permission
@@ -92,9 +93,9 @@ const Sidebar = ({ open, setOpen, collapsed, setCollapsed }) => {
 
   const handleLogout = async () => {
     try {
-      const isEmployee = (user?.role || '').toLowerCase() === 'employee'
+      const loginPath = loginPathForRole(user?.role)
       await logout()
-      navigate(isEmployee ? '/login' : '/admin/login')
+      navigate(loginPath)
     } catch (error) {
       console.error('Logout failed:', error)
     }

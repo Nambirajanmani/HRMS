@@ -326,28 +326,28 @@ const Employees = () => {
         <Table>
           <Table.Header>
             <Table.Row className="bg-gradient-to-r from-indigo-50 to-blue-50">
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Employee
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Department
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Position
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Type
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Status
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Hire Date
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-left text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Portal Access
               </Table.Head>
-              <Table.Head className="px-6 py-3 text-right text-xs font-medium text-indigo-800 uppercase tracking-wider">
+              <Table.Head className="px-4 py-3 text-right text-xs font-medium text-indigo-800 uppercase tracking-wider">
                 Actions
               </Table.Head>
             </Table.Row>
@@ -355,12 +355,12 @@ const Employees = () => {
           <Table.Body className="bg-white divide-y divide-gray-200">
             {employees.map((employee) => (
               <Table.Row key={employee.id} className="hover:bg-indigo-50/50 transition-colors duration-150">
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
                   <div className="flex items-center">
                     <div className="flex-shrink-0">
                       {renderEmployeeAvatar(employee)}
                     </div>
-                    <div className="ml-4">
+                    <div className="ml-3">
                       <div className="text-sm font-medium text-gray-900 group-hover:text-indigo-600">
                         {employee.firstName} {employee.lastName}
                       </div>
@@ -368,33 +368,33 @@ const Employees = () => {
                     </div>
                   </div>
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
                   <div className="text-sm text-gray-900">
                     {employee.department?.name || 'N/A'}
                   </div>
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
                   <div className="text-sm text-gray-900">
                     {employee.position?.title || 'N/A'}
                   </div>
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
                   {getEmploymentTypeBadge(employee.employmentType)}
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
                   {getStatusBadge(employee.employmentStatus)}
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
                   <div className="text-sm text-gray-900">
                     {employee.hireDate ? formatDate(employee.hireDate) : 'N/A'}
                   </div>
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap">
-                  <div className="flex items-center gap-2">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap">
+                  <div className="flex flex-col items-start gap-1.5">
                     {getAccessBadge(employee)}
                     {canApprove && employee.employmentStatus !== 'TERMINATED' && (
                       employee.user?.isActive ? (
-                        <>
+                        <div className="flex items-center gap-3">
                           <button
                             type="button"
                             onClick={() => handleApprove(employee)}
@@ -411,7 +411,7 @@ const Employees = () => {
                           >
                             Revoke
                           </button>
-                        </>
+                        </div>
                       ) : (
                         <button
                           type="button"
@@ -425,7 +425,7 @@ const Employees = () => {
                     )}
                   </div>
                 </Table.Cell>
-                <Table.Cell className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                <Table.Cell className="px-4 py-4 whitespace-nowrap text-right text-sm font-medium">
                   {employee.id ? (
                     <Link
                       to={`/employees/${employee.id}`}

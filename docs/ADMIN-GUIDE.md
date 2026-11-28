@@ -1,6 +1,6 @@
 # HRMS: Admin user guide
 
-For the people who run HR administration in HRMS. Sign in at **`/admin/login`**. Employees use a different page (`/login`), and each login only works on its own page.
+For the people who run HR administration in HRMS. Sign in at **`/admin/login`**. Each role has its own login page (Employees `/login`, HR `/hr/login`, Managers `/manager/login`), and each login only works on its own page. New HR and Manager accounts stay **Pending approval** until an Admin clicks **Approve** under **Users & Roles**; HR cannot approve them.
 
 ## Signing in and security
 

@@ -1,6 +1,7 @@
 import { Navigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import LoadingSpinner from '../UI/LoadingSpinner'
+import { lastLoginPath, homeForRole } from '../../utils/portals'
 
 /**
  * Guards a page.
@@ -23,12 +24,12 @@ const ProtectedRoute = ({ children, requiredRoles = [], permission = null }) => 
 
   if (!user) {
     // Redirect to login page with return url
-    const loginPath = location.pathname.startsWith('/user') ? '/login' : '/admin/login'
+    const loginPath = lastLoginPath()
     return <Navigate to={loginPath} state={{ from: location }} replace />
   }
 
   const role = (user.role || '').toLowerCase()
-  const home = role === 'employee' ? '/user/dashboard' : role === 'manager' ? '/team' : '/dashboard'
+  const home = homeForRole(role)
   const needed = permission ? (Array.isArray(permission) ? permission : [permission]) : []
   const allowedByPermission = needed.length === 0 || needed.some((p) => can(p))
   const allowedByRole = requiredRoles.length === 0 || hasPermission(requiredRoles)

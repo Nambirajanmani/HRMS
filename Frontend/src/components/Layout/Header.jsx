@@ -9,6 +9,7 @@ import {
   ChevronDownIcon
 } from '@heroicons/react/24/outline'
 import { useAuth } from '../../contexts/AuthContext'
+import { loginPathForRole } from '../../utils/portals'
 import GlobalSearch from './GlobalSearch'
 import NotificationBell from './NotificationBell'
 import { cn } from '../../utils/cn'
@@ -19,9 +20,9 @@ const Header = ({ setSidebarOpen, sidebarCollapsed }) => {
 
   const handleLogout = async () => {
     try {
-      const isEmployee = (user?.role || '').toLowerCase() === 'employee'
+      const loginPath = loginPathForRole(user?.role)
       await logout()
-      navigate(isEmployee ? '/login' : '/admin/login')
+      navigate(loginPath)
     } catch (error) {
       console.error('Logout failed:', error)
     }

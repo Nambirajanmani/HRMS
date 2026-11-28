@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect } from "react";
 import toast from "react-hot-toast";
 import { authAPI } from "../services/api";
+import { rememberPortal } from "../utils/portals";
 
 const AuthContext = createContext({});
 
@@ -77,6 +78,7 @@ export const AuthProvider = ({ children }) => {
       localStorage.setItem("refreshToken", refreshToken);
       localStorage.setItem("user", JSON.stringify(userWithRole));
       setUser(userWithRole);
+      rememberPortal(userWithRole.role);
 
       toast.success("Login successful");
       return { success: true };

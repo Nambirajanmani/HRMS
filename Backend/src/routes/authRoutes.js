@@ -12,6 +12,9 @@ import { permissionsForRole } from '../config/permissions.js';
 import { isManualLock } from '../services/accountService.js';
 
 const router = express.Router();
+
+// Portal names used in "please use the ... login" messages
+const PORTAL_LABEL = { ADMIN: 'an Admin', HR: 'an HR', MANAGER: 'a Manager', EMPLOYEE: 'an Employee' };
 // use centralized prisma client
 
 const getEnvVariable = (key, defaultValue) => {
@@ -154,13 +157,17 @@ router.post('/login', async (req, res, next) => {
       return res.status(401).json({ status: 'error', code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
     }
 
-    // Employee accounts stay locked until HR approves them
+    // Accounts stay locked until approved: Employee logins by HR or an Admin,
+    // HR / Manager / Admin logins by an Admin only
     if (!user.isActive) {
       await recordLogin(req, normalizedEmail, user.id, false, 'INACTIVE');
+      const approver = user.role === 'EMPLOYEE' ? 'HR' : 'Admin';
       return res.status(403).json({
         status: 'error',
         code: 'ACCOUNT_PENDING_APPROVAL',
-        message: 'Your account is awaiting HR approval. You can log in once HR approves it.'
+        message: user.lastLoginAt
+          ? `Your account is disabled. Please contact ${approver === 'HR' ? 'HR' : 'an Admin'}.`
+          : `Your account is awaiting ${approver} approval. You can log in once ${approver === 'HR' ? 'HR approves' : 'an Admin approves'} it.`
       });
     }
 
@@ -173,22 +180,16 @@ router.post('/login', async (req, res, next) => {
       });
     }
 
-    // Separate portals: /login is for employees, /admin/login is for Admin/HR/Manager
-    const portal = role?.toLowerCase();
-    if (portal === 'admin' && user.role === 'EMPLOYEE') {
+    // Separate portals, one per role: /login (Employee), /hr/login, /manager/login, /admin/login.
+    // The portal must be given and must match the account's role.
+    const portal = String(role || '').toUpperCase();
+    if (portal !== user.role) {
       await recordLogin(req, normalizedEmail, user.id, false, 'ROLE_MISMATCH');
       return res.status(403).json({
         status: 'error',
         code: 'ROLE_MISMATCH',
-        message: 'This account does not have admin access. Please use the employee login.'
-      });
-    }
-    if (portal === 'employee' && user.role !== 'EMPLOYEE') {
-      await recordLogin(req, normalizedEmail, user.id, false, 'ROLE_MISMATCH');
-      return res.status(403).json({
-        status: 'error',
-        code: 'ROLE_MISMATCH',
-        message: 'This is an admin account. Please use the admin login.'
+        portal: user.role.toLowerCase(),
+        message: `This is ${PORTAL_LABEL[user.role]} account. Please use the ${PORTAL_LABEL[user.role].replace(/^an? /, '')} login.`
       });
     }
 

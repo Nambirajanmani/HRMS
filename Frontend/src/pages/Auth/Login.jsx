@@ -6,32 +6,24 @@ import { useNavigate, useLocation, Link } from 'react-router-dom'
 import LoadingSpinner from '../../components/UI/LoadingSpinner'
 import bgImage from '../../assets/login2.jpg'
 
-// Two separate portals share this page:
-//   /login        -> employee portal (EMPLOYEE accounts only)
-//   /admin/login  -> admin portal    (ADMIN / HR / MANAGER accounts only)
+import { LOGIN_PATHS, ALL_LOGIN_PATHS, homeForRole } from '../../utils/portals'
+
+// Four separate portals share this page, one per role; the server only accepts an
+// account on the portal that matches its role:
+//   /login          -> Employee portal
+//   /hr/login       -> HR portal
+//   /manager/login  -> Manager portal
+//   /admin/login    -> Admin portal
 const PORTALS = {
-  employee: {
-    title: 'Employee Portal',
-    subtitle: 'Sign in to your employee account',
-    placeholder: 'you@company.com',
-    home: '/user/dashboard',
-    switchText: 'HR or Admin?',
-    switchLabel: 'Go to admin login',
-    switchTo: '/admin/login'
-  },
-  admin: {
-    title: 'Admin Portal',
-    subtitle: 'Sign in as HR / Admin',
-    placeholder: 'admin@example.com',
-    home: '/dashboard',
-    switchText: 'Are you an employee?',
-    switchLabel: 'Go to employee login',
-    switchTo: '/login'
-  }
+  employee: { title: 'Employee Portal', subtitle: 'Sign in to your employee account', label: 'Employee' },
+  hr: { title: 'HR Portal', subtitle: 'Sign in to your HR account', label: 'HR' },
+  manager: { title: 'Manager Portal', subtitle: 'Sign in to your manager account', label: 'Manager' },
+  admin: { title: 'Admin Portal', subtitle: 'Sign in to your admin account', label: 'Admin' }
 }
 
 const Login = ({ portal = 'employee' }) => {
-  const config = PORTALS[portal] || PORTALS.employee
+  const config = { ...(PORTALS[portal] || PORTALS.employee), home: homeForRole(portal) }
+  const others = Object.keys(PORTALS).filter((p) => p !== portal)
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const { login } = useAuth()
@@ -53,7 +45,7 @@ const Login = ({ portal = 'employee' }) => {
       const result = await login({ email: data.email, password: data.password, role: portal })
       if (result.success) {
         // Only honour a previous "from" page if it isn't a landing/login page
-        const finalPath = from && !['/', '/login', '/admin/login'].includes(from) ? from : config.home
+        const finalPath = from && !['/', ...ALL_LOGIN_PATHS].includes(from) ? from : config.home
         navigate(finalPath, { replace: true })
       }
     } finally {
@@ -95,7 +87,7 @@ const Login = ({ portal = 'employee' }) => {
                       id="email"
                       type="email"
                       autoComplete="email"
-                      placeholder={config.placeholder}
+                      placeholder="you@company.com"
                       className={`w-full px-4 py-3 rounded-lg backdrop-blur-sm bg-white/10 border ${errors.email ? 'border-red-400/50 focus:ring-red-400 focus:border-red-400' : 'border-white/20 focus:ring-sky-300 focus:border-sky-300'} focus:ring-2 focus:outline-none transition duration-200 text-white placeholder-white/50`}
                       {...register('email', {
                         required: 'Email is required',
@@ -186,13 +178,18 @@ const Login = ({ portal = 'employee' }) => {
             </form>
           </div>
 
-          {/* Glass footer: link to the other portal */}
+          {/* Glass footer: links to the other portals */}
           <div className="backdrop-blur-sm bg-white/5 px-8 py-4 border-t border-white/10">
             <p className="text-center text-sm text-sky-100/80">
-              {config.switchText}{' '}
-              <Link to={config.switchTo} className="font-medium text-sky-300 hover:text-sky-200 transition-colors">
-                {config.switchLabel}
-              </Link>
+              Not {portal === 'manager' ? 'a' : 'an'} {config.label}? Sign in as{' '}
+              {others.map((p, i) => (
+                <span key={p}>
+                  {i > 0 && (i === others.length - 1 ? ' or ' : ', ')}
+                  <Link to={LOGIN_PATHS[p]} className="font-medium text-sky-300 hover:text-sky-200 transition-colors">
+                    {PORTALS[p].label}
+                  </Link>
+                </span>
+              ))}
             </p>
           </div>
         </div>

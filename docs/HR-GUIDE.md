@@ -1,6 +1,6 @@
 # HRMS: HR user guide
 
-For the people who run day-to-day HR work in HRMS. Sign in at **`/admin/login`**, the same page Admins use.
+For the people who run day-to-day HR work in HRMS. Sign in at **`/hr/login`**. Your account must be approved by an Admin first. You can approve Employee logins, but not HR or Manager logins.
 
 ## What HR can and cannot do
 

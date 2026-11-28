@@ -24,6 +24,12 @@ const LandingPage = () => {
                 <Link to="/login" className="text-blue-500 hover:text-blue-400 text-sm font-medium">
                   Employee Login
                 </Link>
+                <Link to="/manager/login" className="ml-6 text-blue-500 hover:text-blue-400 text-sm font-medium">
+                  Manager Login
+                </Link>
+                <Link to="/hr/login" className="ml-6 text-blue-500 hover:text-blue-400 text-sm font-medium">
+                  HR Login
+                </Link>
                 <Link to="/admin/login" className="ml-6 text-blue-500 hover:text-blue-400 text-sm font-medium">
                   Admin Login
                 </Link>

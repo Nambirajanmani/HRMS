@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { lastLoginPath } from '../utils/portals';
 
 // ======================= AXIOS INSTANCE =======================
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
@@ -157,7 +158,7 @@ function handleUnauthorized() {
   localStorage.removeItem('accessToken');
   localStorage.removeItem('refreshToken');
   localStorage.removeItem('user');
-  const loginPath = window.location.pathname.startsWith('/user') ? '/login' : '/admin/login';
+  const loginPath = lastLoginPath();
   window.location.href = `${loginPath}?redirect=${encodeURIComponent(window.location.pathname)}`;
 }
 

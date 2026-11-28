@@ -106,7 +106,7 @@ Record the results with date, tester and pass/fail per step. Fix the findings an
 Use the test company or a copy of real data, never the live payroll month. For each problem, note the screen, what you did, what you expected and what happened.
 
 1. **Sign-in and menu:**
-   - Sign in at `/admin/login` with an HR account.
+   - Sign in at `/hr/login` with an HR account.
    - The menu has no Users & Roles or Settings.
    - Typing `/settings` returns you to the dashboard.
 2. **New joiner:**

@@ -8,7 +8,7 @@ For whoever installs and looks after the HRMS server. Follow the steps in order 
 - **PostgreSQL 17** holds the data in the `hrms` database. The app connects with its own `hrms_app` login, not `postgres`.
 - **Nightly backup:** the scheduled task **HRMS Nightly Backup** writes the database and documents to `BACKUP_DIR`.
 - **Addresses:**
-  - Admins: `http://<server-name>:3001/admin/login`
+  - Admins: `http://<server-name>:3001/admin/login`, HR: `/hr/login`, Managers: `/manager/login`
   - Employees: `http://<server-name>:3001/login`
 
 ## 1. Prerequisites (once)
@@ -51,7 +51,7 @@ For whoever installs and looks after the HRMS server. Follow the steps in order 
 
 - [ ] Create the real Admin logins, two people if possible: `npm run create-admin -- name@company.com`. The password is typed at the prompt.
 - [ ] Sign in as the real Admin. Under **Users & Roles**, disable `admin@example.com` and any remaining test logins.
-- [ ] **HR staff:** add each HR person as an employee, approve their login, then change their role to **HR** under **Users & Roles**. They sign in at `/admin/login`.
+- [ ] **HR staff:** add each HR person as an employee, approve their login, then change their role to **HR** under **Users & Roles**. They sign in at `/hr/login`. An HR account added directly under **Users & Roles** starts **Pending approval** until an Admin approves it.
 - [ ] **Managers:** give team leads the **Manager** role, and set them as the manager of their team members (employee profile › Edit, or **Org Chart**).
 
 ## 6. Company data

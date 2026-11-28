@@ -19,7 +19,7 @@ const personWithRole = async (role, overrides = {}) => {
   const e = await createEmployee(admin, overrides)
   const s = await approveAndLogin(admin, e)
   expectStatus(await api('PATCH', `/users/${s.user.id}/role`, { token: admin, body: { role } }), 200, `make ${role}`)
-  const again = await login(s.email, s.password, 'admin') // role change signs them out; HR/Admin use the admin portal
+  const again = await login(s.email, s.password, role.toLowerCase()) // role change signs them out; each role has its own portal
   return { token: again.accessToken, user: again.user, employee: e, email: s.email, password: s.password }
 }
 
