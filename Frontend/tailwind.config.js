@@ -76,7 +76,6 @@ export default {
   },
   plugins: [
     require('@tailwindcss/forms'),     // Better form styles
-    require('@tailwindcss/typography'), // Prose for rich text
     require('@tailwindcss/aspect-ratio'), // Aspect ratios for media
   ],
 };
