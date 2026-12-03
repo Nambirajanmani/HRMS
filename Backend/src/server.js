@@ -112,6 +112,13 @@ const getEnvVariable = (key, defaultValue) => {
 
 const app = express();
 
+// Behind a hosting proxy (Render, Nginx...), set TRUST_PROXY=1 so rate limits and audit logs see the
+// visitor's real IP instead of the proxy's. Leave unset on a plain office LAN.
+if (process.env.TRUST_PROXY) {
+  const hops = Number(process.env.TRUST_PROXY);
+  app.set('trust proxy', Number.isInteger(hops) ? hops : process.env.TRUST_PROXY);
+}
+
 // Log Prisma queries in development
 if (getEnvVariable('NODE_ENV', 'development') !== 'production') {
   prisma.$on('query', (e) => {
